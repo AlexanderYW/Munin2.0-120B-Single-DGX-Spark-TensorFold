@@ -1,0 +1,292 @@
+diff --git a/zig/kernels/cuda/nemotron_latent.cu b/zig/kernels/cuda/nemotron_latent.cu
+index 594ca8f..226b651 100644
+--- a/zig/kernels/cuda/nemotron_latent.cu
++++ b/zig/kernels/cuda/nemotron_latent.cu
+@@ -183,3 +183,11 @@ extern "C" __global__ void __launch_bounds__(256) tf_super_share_ids(int* __rest
+     const int i = blockIdx.x * 256 + threadIdx.x;
+     if (i < n) IDX[i] = i % S;
+ }
++
++// A dense shared expert's activation in place (Munin 2.0: FP8 or bf16 up and down): x = relu(x)^2, fp32, rounded once.
++extern "C" __global__ void __launch_bounds__(256) tf_super_relu2_rows(__nv_bfloat16* __restrict__ X, long long n) {
++    const long long i = (long long)blockIdx.x * 256 + threadIdx.x;
++    if (i >= n) return;
++    const float v = fmaxf(bf(X[i]), 0.0f);
++    X[i] = __float2bfloat16_rn(__fmul_rn(v, v));
++}
+diff --git a/zig/src/families/nemotron/cuda_engine.zig b/zig/src/families/nemotron/cuda_engine.zig
+index 32f21bf..43953df 100644
+--- a/zig/src/families/nemotron/cuda_engine.zig
++++ b/zig/src/families/nemotron/cuda_engine.zig
+@@ -163,7 +163,8 @@ pub const Engine = struct {
+             if (opts.slide) return error.SlideNeedsMlx; // the learner reads MLX 4-bit projections
+             try e.k.loadModelopt(ctx);
+         }
+-        if (e.c.salm) try e.k.loadBf16Experts(ctx);
++        // a latent ModelOpt checkpoint may keep experts in bf16 (Munin 2.0's MTP layer): cuda_latent's bf16 tables
++        if (e.c.salm or (e.c.format == .modelopt and e.c.latent > 0 and !e.c.bolt)) try e.k.loadBf16Experts(ctx);
+         if (e.c.latent > 0) try e.k.loadLatent();
+         if (e.c.ck) try e.k.loadCk(ctx);
+         // the ranks' lines first: a rank that never comes, refuses, fails or dies is named, not waited on
+diff --git a/zig/src/families/nemotron/cuda_latent.zig b/zig/src/families/nemotron/cuda_latent.zig
+index 5bfeef0..794f332 100644
+--- a/zig/src/families/nemotron/cuda_latent.zig
++++ b/zig/src/families/nemotron/cuda_latent.zig
+@@ -13,10 +13,16 @@ const state = @import("cuda_state.zig");
+ const four = @import("cuda_latent_ck.zig");
+ 
+ const Nvfp4Experts = cuda.experts.Nvfp4Experts;
++const Bf16Experts = cuda.experts.Bf16Experts;
+ const Tensor = core.checkpoint.Tensor;
+ 
+-/// A layer's experts in the shares a rank holds: routed (latent width) and shared (hidden width); `ck` in its own math.
+-pub const Tables = struct { routed: kern.Experts, shared: kern.Experts, ck: ?four.Tables = null };
++/// A shared expert whose up and down are not both NVFP4 (Munin 2.0 keeps it FP8, or bf16 in a few layers and its MTP
++/// layer): two projections read as stored, relu^2 between them, bf16 rows out; one GPU.
++pub const Dense = struct { up: kern.QLinear, down: kern.QLinear };
++
++/// A layer's experts in the shares a rank holds: routed (latent width) and shared (hidden width); `ck` in its own math;
++/// `dense` the shared expert as two projections instead of `shared` (then unused).
++pub const Tables = struct { routed: kern.Experts, shared: kern.Experts, ck: ?four.Tables = null, dense: ?Dense = null };
+ 
+ /// A layer's weights past the router: hidden to latent and back (bf16), its expert tables, its id in rank jobs.
+ pub const Latent = struct { into: kern.QLinear, out: kern.QLinear, t: Tables, id: u32 };
+@@ -37,6 +43,7 @@ pub const Fns = struct {
+     combine_sums: cuda.Function,
+     moe_out_sums: cuda.Function,
+     share_ids: cuda.Function,
++    relu2: cuda.Function,
+ 
+     pub fn load(d: *const cuda.Driver) !Fns {
+         var mod = try cuda.Module.load(d, cuda.kernels.nemotron_latent);
+@@ -50,6 +57,7 @@ pub const Fns = struct {
+             .combine_sums = try mod.function("tf_super_combine_sums"),
+             .moe_out_sums = try mod.function("tf_super_moe_out_sums"),
+             .share_ids = try mod.function("tf_super_share_ids"),
++            .relu2 = try mod.function("tf_super_relu2_rows"),
+         };
+     }
+ 
+@@ -166,10 +174,31 @@ pub fn agree(gpa: std.mem.Allocator, io: std.Io, c: Config, g: *const cuda.tp_gr
+ pub fn tables(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8, c: Config) !Tables {
+     var a: [128]u8 = undefined;
+     const r = try table(L, ck, try std.fmt.bufPrint(&a, "{s}.routed", .{label}), pre, "experts.{d}.", c.experts, c.latent, c.expert_width, c);
++    if (try denseShared(L, ck, label, pre, c)) |d| {
++        const none: kern.Experts = .{ .format = .nvfp4, .up = 0, .down = 0, .width = 0, .dims = 0, .experts = 0 };
++        return .{ .routed = r.experts, .shared = none, .ck = if (r.ck) |x| .{ .routed = x, .shared = std.mem.zeroes(cuda.ck.Layer) } else null, .dense = d };
++    }
+     const s = try table(L, ck, try std.fmt.bufPrint(&a, "{s}.shared", .{label}), pre, "shared_experts.", 1, c.hidden, c.shared_width, c);
+     return .{ .routed = r.experts, .shared = s.experts, .ck = if (r.ck) |x| .{ .routed = x, .shared = s.ck.? } else null };
+ }
+ 
++/// The shared expert as two projections when its up and down are not both NVFP4, else null (the grouped tables).
++fn denseShared(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8, c: Config) !?Dense {
++    var a: [128]u8 = undefined;
++    var b: [192]u8 = undefined;
++    const up_w = try ck.get(try std.fmt.bufPrint(&b, "{s}shared_experts.up_proj.weight", .{pre}));
++    const down_w = try ck.get(try std.fmt.bufPrint(&b, "{s}shared_experts.down_proj.weight", .{pre}));
++    if (up_w.dtype == .u8 and down_w.dtype == .u8) return null;
++    if (c.world > 1) {
++        std.log.err("{s}: this shared expert is stored FP8/bf16, not NVFP4; it runs on one GPU only (TF_NEMOTRON_WORLD=1)", .{pre});
++        return error.TensorParallelNotBuilt;
++    }
++    const up = try modelopt.dense(L, ck, try std.fmt.bufPrint(&a, "{s}.shared_up", .{label}), &.{try std.fmt.bufPrint(&b, "{s}shared_experts.up_proj", .{pre})});
++    const down = try modelopt.dense(L, ck, try std.fmt.bufPrint(&a, "{s}.shared_down", .{label}), &.{try std.fmt.bufPrint(&b, "{s}shared_experts.down_proj", .{pre})});
++    if (up.outputs() != c.shared_width or up.inputs() != c.hidden or down.outputs() != c.hidden or down.inputs() != c.shared_width) return error.SharedExpertWidth;
++    return .{ .up = up, .down = down };
++}
++
+ /// A latent MoE layer: router, bias, the two latent projections and both expert tables; `id` names it in rank jobs.
+ pub fn load(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8, c: Config, id: u32) !W.MoE {
+     var a: [128]u8 = undefined;
+@@ -227,6 +256,12 @@ const Table = struct { experts: kern.Experts, ck: ?cuda.ck.Layer = null };
+ 
+ /// `count` relu^2 experts of `width` in c.shares shares; this rank's shares stacked share-major (share * count + e).
+ fn table(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8, comptime mid: []const u8, count: usize, dims: usize, width: usize, c: Config) !Table {
++    {
++        var nb: [192]u8 = undefined;
++        var wb: [200]u8 = undefined;
++        const first_w = try ck.get(try std.fmt.bufPrint(&wb, "{s}.weight", .{try expertName(&nb, pre, mid, 0, "up_proj")}));
++        if (first_w.dtype == .bf16) return bf16Table(L, ck, label, pre, mid, count, dims, width, c);
++    }
+     const own = c.ownShares();
+     const sw = width / c.shares;
+     const first = c.rank * own;
+@@ -308,6 +343,42 @@ fn table(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8,
+     return .{ .experts = layer };
+ }
+ 
++/// `count` relu^2 experts stored in bf16 (Munin 2.0's MTP layer) on the grouped bf16 kernels, cut into this rank's
++/// shares as `table` cuts NVFP4 ones (share-major, share * count + e); no checkpoint-math tiles, so `ck` stays null.
++fn bf16Table(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8, comptime mid: []const u8, count: usize, dims: usize, width: usize, c: Config) !Table {
++    const k4 = if (L.ops.k.bf16x) |*x| x else return error.Bf16ExpertsNotLoaded;
++    const own = c.ownShares();
++    const sw = width / c.shares;
++    const first = c.rank * own;
++    var layer: kern.Experts = .{ .format = .bf16, .up = 0, .down = 0, .width = sw, .dims = dims, .experts = count * own, .relu2 = true };
++    var a: [128]u8 = undefined;
++    var b: [192]u8 = undefined;
++    for ([2]bool{ true, false }) |up| {
++        // as stored (nn.Linear): up [width, dims], down [dims, width]; a share is up's rows or down's columns
++        const file_n = if (up) width else dims;
++        const file_k = if (up) dims else width;
++        const n = if (up) sw else dims;
++        const k = if (up) dims else sw;
++        const per = file_n * file_k * 2;
++        const base = try L.tmp(count * per);
++        for (0..count) |e| {
++            const p = try modelopt.part(ck, try expertName(&b, pre, mid, e, if (up) "up_proj" else "down_proj"));
++            if (p.kind != .bf16 or p.n != file_n or p.k != file_k) return error.UnexpectedTensor;
++            try L.src.upload(base + e * per, p.w.bytes);
++        }
++        const one = Bf16Experts.bytes(count, n, k);
++        const out = try L.alloc(try std.fmt.bufPrint(&a, "{s}.{s}", .{ label, if (up) "up" else "down" }), one * own);
++        try L.src.flush();
++        for (0..own) |s| {
++            const share = first + s;
++            const from: Bf16Experts.Source = if (up) .{ .stride = file_n * file_k, .ld = file_k, .n0 = share * sw, .in_out = false } else .{ .stride = file_n * file_k, .ld = file_k, .k0 = share * sw, .in_out = false };
++            try k4.pack(L.ops.s, base, from, out + s * one, count, n, k);
++        }
++        if (up) layer.up = out else layer.down = out;
++    }
++    return .{ .experts = layer };
++}
++
+ fn int(x: usize) c_int {
+     return @intCast(x);
+ }
+@@ -329,13 +400,17 @@ fn route(f: *const fwd.Forward, m: W.MoE, x: u64, rows: usize) !void {
+ 
+ /// One share set's expert rows into `out` (fp32 a share, or four.summed's bf16 sums): routed pairs, then the shared's.
+ pub fn partials(o: kern.Ops, t: Tables, s: Scratch, picks: u64, lat: u64, hidden: u64, rows: usize, own: usize, c: Config, out: u64) !void {
+-    try routed(o, t, s, picks, lat, rows, own, c, out);
++    if (t.dense != null) return error.TensorParallelNotBuilt; // denseShared refuses ranks before this is reached
++    try routed(o, t, s, picks, lat, rows, own, c, out, four.summed(c, rows));
+     try sharedRows(o, t, s, hidden, rows, own, c, out + @as(u64, rows * c.top_k * own) * c.latent * 4);
+ }
+ 
+-/// `picks`' pairs through the routed experts into `out` (partials' first region).
+-fn routed(o: kern.Ops, t: Tables, s: Scratch, picks: u64, lat: u64, rows: usize, own: usize, c: Config, out: u64) !void {
+-    if (t.ck) |x| return four.routed(o, x.routed, s.plan, s.act, s.ck4, picks, lat, rows, own, c, out);
++/// `picks`' pairs through the routed experts into `out` (partials' first region); `sum`: bf16 share sums a pick.
++fn routed(o: kern.Ops, t: Tables, s: Scratch, picks: u64, lat: u64, rows: usize, own: usize, c: Config, out: u64, sum: bool) !void {
++    if (t.ck) |x| return four.routed(o, x.routed, s.plan, s.act, s.ck4, picks, lat, rows, own, c, out, sum);
++    // the grouped kernels' activations: every row when the checkpoint's math is off, else the calls under its prompt
++    // kernels (cuda_state's act_rows); only the MTP layer's bf16 experts come here then, on a round's last rows
++    if (c.ck and rows >= cuda.ck.prompt_tokens) return error.RowsPastScratch;
+     const pairs = rows * c.top_k * own;
+     const g = o.grouped();
+     try o.plan(picks, pairs, t.routed.experts, 16, s.plan);
+@@ -367,10 +442,13 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
+     const D: u64 = c.hidden;
+     const Lw: u64 = c.latent;
+     const sh = b.ymoe + @as(u64, pairs) * Lw * 4; // the shared expert's rows
+-    const sums = lt.t.ck != null and four.summed(c, rows); // the down kernels summed each pick's shares (bf16)
++    const dense = lt.t.dense; // the shared expert as two projections: bf16 rows [rows, D] at sh, on this stream
++    // the down kernels summed each pick's shares (bf16); a dense shared expert keeps the per-share fp32 rows (same bits)
++    const sums = lt.t.ck != null and dense == null and four.summed(c, rows);
+     const window = rows <= state.windowRows(c); // the shared expert's fixed plans; on one GPU, the side stream
+     const scratch: Scratch = .{ .plan = b.plan, .act = b.act, .sact = b.sact, .sids = b.sids, .ck4 = b.ck4, .shared_plan = if (window) b.latentPlan(c, rows) else null };
+-    const side = if (window and f.tp == null) f.side else null;
++    // the dense projections share the lane partials and the e4m3 rows with lt.into and lt.out: not beside them
++    const side = if (window and f.tp == null and dense == null) f.side else null;
+     if (side) |sd| {
+         try sd.fork.record(o.s);
+         try sd.s.wait(sd.fork);
+@@ -382,8 +460,8 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
+     try f.mark(.route);
+     try o.linear().decode(o.s, lt.into, .{ .x = b.y, .part = o.part }, b.lat, rows);
+     if (f.tp != null) try worker.send(f, lt.id, rows); // the other ranks' shares start while ours run
+-    try routed(o, lt.t, scratch, b.pick, b.lat, rows, own, c, b.ymoe);
+-    if (side == null) try sharedRows(o, lt.t, scratch, b.y, rows, own, c, sh);
++    try routed(o, lt.t, scratch, b.pick, b.lat, rows, own, c, b.ymoe, sums);
++    if (dense) |d| try denseRows(o, fns, d, b.y, rows, c, sh) else if (side == null) try sharedRows(o, lt.t, scratch, b.y, rows, own, c, sh);
+     try f.mark(.experts_down);
+     // one GPU: shares interleaved by pair; ranks: each rank's rows in its own region of ymoe, in rank order
+     var share_stride: u64 = Lw;
+@@ -426,7 +504,7 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
+     var z: cuda.Args = .{};
+     z.add(b.delta);
+     z.add(sh);
+-    if (sums) {
++    if (sums or dense != null) { // bf16 rows a token: moe_out's bf16 rounding of the share sum, then the same add
+         z.add(int(c.hidden));
+         return go(fns.moe_out_sums, o.s, .{ rows, (c.hidden + 2047) / 2048, 1 }, 256, 0, &z);
+     }
+@@ -437,6 +515,19 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
+     try go(fns.moe_out, o.s, .{ rows, (c.hidden + 255) / 256, 1 }, 256, 0, &z);
+ }
+ 
++/// A dense shared expert's rows: down(relu^2(up y)) as bf16 [rows, D] at `out`, up's bf16 rows after them. Both sit in
++/// ymoe's shared region (rows * own * D fp32 a pass, at least D * 2 + shared_width * 2 bytes a row on one GPU).
++fn denseRows(o: kern.Ops, fns: Fns, d: Dense, y: u64, rows: usize, c: Config, out: u64) !void {
++    const act = out + @as(u64, rows) * c.hidden * 2;
++    try o.linear().decode(o.s, d.up, .{ .x = y, .part = o.part }, act, rows);
++    const n = rows * c.shared_width;
++    var a: cuda.Args = .{};
++    a.add(act);
++    a.add(@as(i64, @intCast(n)));
++    try go(fns.relu2, o.s, .{ (n + 255) / 256, 1, 1 }, 256, 0, &a);
++    try o.linear().decode(o.s, d.down, .{ .x = act, .part = o.part }, out, rows);
++}
++
+ /// The shared expert's pair ids for up to `rows` rows (share i % own), written once at load.
+ pub fn initShareIds(fns: Fns, s: cuda.Stream, ids: u64, rows: usize, own: usize) !void {
+     var a: cuda.Args = .{};
+@@ -458,3 +549,18 @@ test "router slices and a rank's expert rows" {
+     c.world = 2;
+     try std.testing.expectEqual(@as(usize, 3 * 22 * 1024 + 3 * 4096), partFloats(c, 3));
+ }
++
++test "a dense shared expert's rows fit the shared region of a pass" {
++    var c: Config = undefined;
++    c.top_k = 22;
++    c.latent = 1024;
++    c.hidden = 4096;
++    c.shared_width = 5376;
++    c.shares = 2;
++    c.world = 1;
++    // from sh (past the routed pairs) to the end of ymoe at R rows, for every pass of rows <= R
++    for ([_]usize{ 1, 7, 64, 127, 128, 3072 }) |rows| {
++        const room = (partFloats(c, rows) - rows * c.top_k * c.ownShares() * c.latent) * 4;
++        try std.testing.expect(rows * (c.hidden + c.shared_width) * 2 <= room);
++    }
++}
+diff --git a/zig/src/families/nemotron/cuda_latent_ck.zig b/zig/src/families/nemotron/cuda_latent_ck.zig
+index 27e37ee..02169f8 100644
+--- a/zig/src/families/nemotron/cuda_latent_ck.zig
++++ b/zig/src/families/nemotron/cuda_latent_ck.zig
+@@ -59,8 +59,9 @@ pub fn summed(c: Config, rows: usize) bool {
+     return rows >= cuda.ck.prompt_tokens and c.world == 1;
+ }
+ 
+-/// The routed pairs' rows into `out` (fp32 a share, or summed); prompt passes' up writes down's NVFP4 rows itself.
+-pub fn routed(o: kern.Ops, r: Layer, plan: kern.Plan, act: u64, ck4: u64, picks: u64, lat: u64, rows: usize, own: usize, c: Config, out: u64) !void {
++/// The routed pairs' rows into `out` (fp32 a share, or summed when `sum`, which the caller takes from `summed`, or
++/// false where its shared expert is two projections); prompt passes' up writes down's NVFP4 rows itself.
++pub fn routed(o: kern.Ops, r: Layer, plan: kern.Plan, act: u64, ck4: u64, picks: u64, lat: u64, rows: usize, own: usize, c: Config, out: u64, sum: bool) !void {
+     const q = if (o.k.ck) |*x| x else return error.CheckpointMathNotLoaded;
+     if (ck4 == 0) return error.NoCheckpointRows;
+     const at = rowsAt(c, @import("cuda_state.zig").pass_rows, ck4);
+@@ -71,7 +72,7 @@ pub fn routed(o: kern.Ops, r: Layer, plan: kern.Plan, act: u64, ck4: u64, picks:
+     const items = kern.maxItems(pairs, r.experts, t);
+     if (t == cuda.ck.prompt_tile) {
+         try q.promptUp(o.s, r, at.lat, rows, c.top_k * own, plan, pairs, at.act, items);
+-        if (summed(c, rows)) return q.promptSum(o.s, r, at.act, pairs, plan, out, items, own);
++        if (sum) return q.promptSum(o.s, r, at.act, pairs, plan, out, items, own);
+         return q.promptDown(o.s, r, at.act, pairs, plan, out, items);
+     }
+     try q.up(o.s, r, at.lat, rows, c.top_k * own, plan, act, items);
+diff --git a/zig/src/families/nemotron/cuda_state.zig b/zig/src/families/nemotron/cuda_state.zig
+index 9dc9b12..57b6f70 100644
+--- a/zig/src/families/nemotron/cuda_state.zig
++++ b/zig/src/families/nemotron/cuda_state.zig
+@@ -92,7 +92,7 @@ fn seqSizes(c: Config, max_len: usize) [seq_fields.len]usize {
+ 
+ /// The most fp32 slice partials the lane matmul writes when it reduces them: every dense shape, rows short of fusing.
+ fn lanePartBytes(c: Config) usize {
+-    const shapes = [_][2]usize{ .{ c.projDim(), c.hidden }, .{ c.hidden, c.inner() }, .{ c.qkvDim(), c.hidden }, .{ c.hidden, c.heads * c.head_dim }, .{ c.vocab, c.hidden }, .{ c.hidden, 2 * c.hidden }, .{ c.latent, c.hidden }, .{ c.hidden, c.latent } };
++    const shapes = [_][2]usize{ .{ c.projDim(), c.hidden }, .{ c.hidden, c.inner() }, .{ c.qkvDim(), c.hidden }, .{ c.hidden, c.heads * c.head_dim }, .{ c.vocab, c.hidden }, .{ c.hidden, 2 * c.hidden }, .{ c.latent, c.hidden }, .{ c.hidden, c.latent }, .{ c.shared_width, c.hidden }, .{ c.hidden, c.shared_width } };
+     const rows = cuda.qmmf.fused_rows - 1;
+     var most: usize = 16;
+     for (shapes) |s| {

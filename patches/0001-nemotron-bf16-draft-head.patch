@@ -1,0 +1,32 @@
+diff --git a/zig/src/families/nemotron/cuda_modelopt.zig b/zig/src/families/nemotron/cuda_modelopt.zig
+index c5e4d0d..99fd08d 100644
+--- a/zig/src/families/nemotron/cuda_modelopt.zig
++++ b/zig/src/families/nemotron/cuda_modelopt.zig
+@@ -420,13 +420,26 @@ fn draftHead(L: *Loader, ck: *core.Checkpoint, c: Config) !void {
+     try W.draftIds(L, ids);
+ }
+ 
+-/// Super's head_rows: lm_head's FP8 rows for the draft ids, packed as a head of their own (the head's scales).
++/// Super's head_rows: lm_head's FP8 rows for the draft ids, packed as a head of their own (the head's scales);
++/// a bf16 lm_head (Munin 2.0) gives bf16 rows.
+ pub fn fp8DraftHead(L: *Loader, ck: *core.Checkpoint, c: Config) !void {
+     const m = try kernels(L);
+     const ids = try draft_ids.load(L.gpa, c.vocab);
+     defer L.gpa.free(ids);
+     var buf: [192]u8 = undefined;
+     const p = try part(ck, try name(&buf, "{s}lm_head", .{c.prefix()}));
++    if (p.kind == .bf16 and p.n == c.vocab and p.k == c.hidden) {
++        const rows = try L.staging(ids.len * p.k * 2);
++        try W.gatherRows(L, p.w, ids, rows);
++        const src = try L.tmp(rows.len);
++        try L.ops.upload(src, rows);
++        const head = try L.alloc("draft_head.weight", cuda.modelopt.padded(ids.len) * p.k * 2);
++        try m.pack.bf16Lane(L.ops.s, src, head, ids.len, p.k);
++        L.w.draft_head = .{ .bf16 = cuda.modelopt.bf16Weight(head, ids.len, p.k) };
++        try W.draftIds(L, ids);
++        L.w.draft_coverage = try .init(L.gpa, c.vocab, ids); // the whole head stays resident: streams draft on either
++        return;
++    }
+     if (p.kind != .fp8 or p.n != c.vocab or p.k != c.hidden) return error.UnexpectedTensor;
+     const act: f32 = if (L.ops.k.ck != null) p.act else 0;
+     if (L.ops.k.ck != null and act == 0) return error.NoInputScale;
