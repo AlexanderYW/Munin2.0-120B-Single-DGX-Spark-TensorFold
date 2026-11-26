@@ -4,7 +4,7 @@ Serve **Munin 2.0** from Danish Foundation Models on a single NVIDIA DGX Spark (
 OpenAI-compatible API. The checkpoint is [`danish-foundation-models/munin-2.0-nvfp4`](https://huggingface.co/danish-foundation-models/munin-2.0-nvfp4)
 at revision `587a57d0`. Munin 2.0 is a Danish-and-English reasoning model with the Nemotron 3 Super 120B-A12B
 architecture (Nemotron-H: Mamba-2, attention and a latent MoE). The recipe serves it with [TensorFold](https://github.com/ashhart/TensorFold)'s Zig engine,
-`tensorfold-native` (release [v1.3.4](https://github.com/ashhart/TensorFold/releases/tag/v1.3.4), commit `12ebd414`),
+`tensorfold-native` (release [v1.3.5](https://github.com/ashhart/TensorFold/releases/tag/v1.3.5), commit `02b324ae`),
 plus the two patches in [`patches/`](patches/README.md), inside NVIDIA's PyTorch container. It uses one GPU and drafts
 with the checkpoint's own MTP head.
 
@@ -16,7 +16,7 @@ with the checkpoint's own MTP head.
 ## Why the patches
 
 TensorFold serves this architecture from NVIDIA's Nemotron 3.5 Super VL NVFP4 export. Munin's ModelOpt
-`MIXED_PRECISION` export keeps three parts in other formats, and stock v1.3.4 refuses all three at load:
+`MIXED_PRECISION` export keeps three parts in other formats, and stock v1.3.5 refuses all three at load:
 
 - the MoE shared expert in FP8 (bf16 or NVFP4 in a few layers) instead of NVFP4
 - the whole MTP layer in bf16, including its 512 routed experts
@@ -69,9 +69,13 @@ Decode with MTP drafts, `--precision checkpoint` (the defaults):
 
 | Prompt | 1 stream, greedy | 4 streams, greedy (aggregate) | 1 stream, T=0.8 | 4 streams, T=0.8 (aggregate) | Accepted tokens a round (greedy, 1 stream) |
 | --- | --- | --- | --- | --- | --- |
-| Danish prose | 26.8 tok/s | 78.5 tok/s | 24.3 tok/s | 58.3 tok/s | 2.31 |
-| English prose | 31.5 tok/s | 96.5 tok/s | 30.6 tok/s | 66.5 tok/s | 2.61 |
-| Python code | 39.4 tok/s | 133.0 tok/s | 39.8 tok/s | 81.7 tok/s | 3.94 |
+| Danish prose | 26.7 tok/s | 80.1 tok/s | 24.3 tok/s | 58.3 tok/s | 2.31 |
+| English prose | 31.8 tok/s | 104.3 tok/s | 30.6 tok/s | 66.5 tok/s | 2.64 |
+| Python code | 39.5 tok/s | 133.5 tok/s | 39.8 tok/s | 81.7 tok/s | 3.94 |
+
+The greedy columns and the `checkpoint` prefill column were measured on v1.3.5. The T=0.8 columns, the `DRAFTS=0`,
+`MTP_DRAFTS=3` and `PRECISION=full` figures were measured on v1.3.4. That release's greedy decode was within 1% on one
+stream (26.8 / 31.5 / 39.4 tok/s) and 78.5 / 96.5 / 133.0 tok/s across four.
 
 Without drafts (`DRAFTS=0`) every prompt decodes at 16.6 tok/s on one stream and 60.1 tok/s across four. MTP
 therefore gives 1.6x on Danish, 1.9x on English and 2.4x on code. Danish accepts fewer drafts than English, which is
@@ -83,9 +87,13 @@ Cold prefill (fresh random Danish and English text every run, nothing resumed fr
 
 | Prompt | `checkpoint` (default) | `full` |
 | --- | --- | --- |
-| 5.5k tokens | 2.92 s, 1,889 tok/s | 4.57 s, 1,206 tok/s |
-| 22k tokens | 11.32 s, 1,945 tok/s | 18.03 s, 1,224 tok/s |
-| 88k tokens | 51.24 s, 1,710 tok/s | |
+| 5.5k tokens | 2.89 s, 1,901 tok/s | 4.57 s, 1,206 tok/s |
+| 22k tokens | 12.38 s, 1,767 tok/s | 18.03 s, 1,224 tok/s |
+| 88k tokens | 55.18 s, 1,593 tok/s | |
+
+On v1.3.4 the long prompts were 7–9% faster (22k: 11.32 s, 88k: 51.24 s). The likely cause, not isolated: v1.3.5 fills a new prompt in chunks of up
+to 4,096 tokens between other streams' decode rounds (TensorFold #4700), so a long prompt no longer stalls replies
+already streaming.
 
 Time to first token on the short decode prompts is 0.1 s for one stream and about 0.3 s for four. A later turn of
 the same conversation resumes from the prompt cache.
@@ -113,7 +121,7 @@ Extra `tensorfold-native serve` arguments go after the defaults and win: `./star
 
 ## Disk
 
-The image (`tensorfold-munin2:v1.3.4-12ebd41`) adds about 1 GB to NVIDIA's `pytorch:26.07-py3` base. The checkpoint
+The image (`tensorfold-munin2:v1.3.5-02b324a`) adds about 1 GB to NVIDIA's `pytorch:26.07-py3` base. The checkpoint
 takes 75 GiB under `HF_CACHE`. On a tight disk, run `scripts/prepare.sh --image-only` first, then
 `docker builder prune` to drop the build stage's layers, then `scripts/prepare.sh` for the download.
 

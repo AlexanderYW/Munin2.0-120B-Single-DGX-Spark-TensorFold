@@ -1,15 +1,15 @@
 # Patches
 
-Applied in order with `git apply` on TensorFold [v1.3.4](https://github.com/ashhart/TensorFold/releases/tag/v1.3.4)
-(`12ebd414`) when `scripts/prepare.sh` builds the image. Both change only the Nemotron family's CUDA loader and
+Applied in order with `git apply` on TensorFold [v1.3.5](https://github.com/ashhart/TensorFold/releases/tag/v1.3.5)
+(`02b324ae`) when `scripts/prepare.sh` builds the image. Both change only the Nemotron family's CUDA loader and
 forward pass (`zig/src/families/nemotron/`, `zig/kernels/cuda/nemotron_latent.cu`). They leave Nemotron 3.5 Super VL,
 Lightning and Bolt checkpoints on the paths they used before.
 
 TensorFold serves the latent-MoE Nemotron-H (`nemotron_h` with `moe_latent_size`) from NVIDIA's Nemotron 3.5 Super VL
 NVFP4 export. Munin 2.0 has the same text model (88 blocks, 512 experts, 22 picked, a 1,024-wide latent, one MTP
-layer), but its ModelOpt `MIXED_PRECISION` export stores three things differently. Stock v1.3.4 refuses all three at load:
+layer), but its ModelOpt `MIXED_PRECISION` export stores three things differently. Stock v1.3.5 refuses all three at load:
 
-| Tensor | Super VL NVFP4 | Munin 2.0 NVFP4 | Stock v1.3.4 |
+| Tensor | Super VL NVFP4 | Munin 2.0 NVFP4 | Stock v1.3.5 |
 | --- | --- | --- | --- |
 | `mixer.shared_experts.{up,down}_proj` | NVFP4 | FP8 in 37 layers; FP8 up / NVFP4 down in layer 1; one bf16 half in layers 8, 41, 76 | `UnexpectedTensor` (the shared table takes NVFP4 only) |
 | `mtp.layers.1.mixer.experts.*` | NVFP4 | bf16 (the whole MTP layer is excluded from quantization) | `UnexpectedTensor` |
