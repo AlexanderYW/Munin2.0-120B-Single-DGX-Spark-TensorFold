@@ -1,0 +1,227 @@
+diff --git a/zig/kernels/cuda/ck_lane.cu b/zig/kernels/cuda/ck_lane.cu
+index 0d70e6ca5..01c4f81a5 100644
+--- a/zig/kernels/cuda/ck_lane.cu
++++ b/zig/kernels/cuda/ck_lane.cu
+@@ -180,6 +180,7 @@ TF_CK8(tf_ck8_64s, 64, 64, 1, true, false)
+ TF_CK8(tf_ck8_64sc, 64, 64, 1, true, true)
+ TF_CK8(tf_ck8_128, 128, 64, 2, true, false)
+ TF_CK8(tf_ck8_128c, 128, 128, 2, true, true)
++TF_CK8(tf_ck8_128_128, 128, 128, 2, true, false)
+ 
+ // The slices summed in slice order, one fp32 add a slice, then the factor and one bf16 rounding.
+ extern "C" __global__ void __launch_bounds__(256)
+diff --git a/zig/src/cuda/ck.zig b/zig/src/cuda/ck.zig
+index 7b7effe16..f08895d2c 100644
+--- a/zig/src/cuda/ck.zig
++++ b/zig/src/cuda/ck.zig
+@@ -57,6 +57,7 @@ pub const Ck = struct {
+     lane_mod: Module,
+     experts_mod: Module,
+     lane: [10]Function, // row tiles 16, 32, 64, 64 skipping, 128 skipping (128 x 128 clustered); plain then clustered
++    lane_128_128: Function, // 128 x 128 unclustered prompt tile (sm_90+, sk == 1)
+     reduce: Function,
+     quant8_fn: Function,
+     quant4_fn: Function,
+@@ -79,7 +80,9 @@ pub const Ck = struct {
+         c.lane_mod = lane_mod;
+         c.experts_mod = experts_mod;
+         for ([_][:0]const u8{ "tf_ck8_16", "tf_ck8_16c", "tf_ck8_32", "tf_ck8_32c", "tf_ck8_64", "tf_ck8_64c", "tf_ck8_64s", "tf_ck8_64sc", "tf_ck8_128", "tf_ck8_128c" }, &c.lane) |name, *f| f.* = try lane_mod.function(name);
++        c.lane_128_128 = try lane_mod.function("tf_ck8_128_128");
+         for (c.lane[8..]) |f| try f.allowDynamicShared(65536);
++        try c.lane_128_128.allowDynamicShared(65536);
+         c.reduce = try lane_mod.function("tf_ck8_reduce");
+         c.quant8_fn = try lane_mod.function("tf_ck_quant8");
+         c.quant4_fn = try experts_mod.function("tf_ck_quant4");
+@@ -132,9 +135,10 @@ pub const Ck = struct {
+         const cluster = sk > 1 and sk <= 8 and c.clusters;
+         if (sk > 1 and !cluster and part == 0) return error.NeedsPartials;
+         const prompt = ti == 4;
++        const wide_plain = prompt and !cluster and c.clusters and sk == 1;
+         const bm: usize = ([_]usize{ 16, 32, 64, 64, 128 })[ti];
+-        const bn: usize = if (prompt and cluster) 128 else 64;
+-        const f = c.lane[ti * 2 + @intFromBool(cluster)];
++        const bn: usize = if (prompt and (cluster or wide_plain)) 128 else 64;
++        const f = if (wide_plain) c.lane_128_128 else c.lane[ti * 2 + @intFromBool(cluster)];
+         const stage = (bm * 64 + bn * 64 + 127) / 128 * 128;
+         const smem: u32 = @intCast(@max(4 * stage, if (cluster) bm * bn * 4 else 0));
+         const rows_t = (m + bm - 1) / bm;
+diff --git a/zig/src/families/nemotron/cuda_kernels.zig b/zig/src/families/nemotron/cuda_kernels.zig
+index ee5ea6719..04a5e71e4 100644
+--- a/zig/src/families/nemotron/cuda_kernels.zig
++++ b/zig/src/families/nemotron/cuda_kernels.zig
+@@ -192,6 +192,10 @@ pub const Kernels = struct {
+         const sms: usize = @intCast(try ctx.attribute(.multiprocessor_count));
+         var lane = try cuda.qmmf.Lane.load(k.d, major);
+         errdefer lane.unload();
++        const env = @import("sys").environment;
++        if (try env.read(bool, "TF_NEMOTRON_PROMPT_BF16", true)) try lane.loadPrompt(k.d);
++        lane.pdl = (try env.read(bool, "TF_NEMOTRON_PDL", true)) and major >= 9;
++        if (try env.read(bool, "TF_NEMOTRON_FUSED_SPLIT", false)) lane.fuse_split_n = 2048;
+         var gemm = try cuda.nvfp4.Prompt.load(k.d);
+         errdefer gemm.unload();
+         var experts = try cuda.experts.Nvfp4Experts.load(k.d, sms);
+diff --git a/zig/src/families/nemotron/cuda_latent.zig b/zig/src/families/nemotron/cuda_latent.zig
+index 8c0b19541..3896b5e7e 100644
+--- a/zig/src/families/nemotron/cuda_latent.zig
++++ b/zig/src/families/nemotron/cuda_latent.zig
+@@ -449,26 +449,33 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
+     const D: u64 = c.hidden;
+     const Lw: u64 = c.latent;
+     const sh = b.ymoe + @as(u64, pairs) * Lw * 4; // the shared expert's rows
+-    const dense = lt.t.dense; // the shared expert as two projections: bf16 rows [rows, D] at sh, on this stream
+-    // the down kernels summed each pick's shares (bf16); a dense shared expert keeps the per-share fp32 rows (same bits)
+-    const sums = lt.t.ck != null and dense == null and four.summed(c, rows);
++    const dense = lt.t.dense; // the shared expert as two projections: bf16 rows [rows, D] at sh
++    // the routed down kernels sum each pick's shares to bf16 independently of whether the shared expert is dense
++    const sums = lt.t.ck != null and four.summed(c, rows);
+     const window = rows <= state.windowRows(c); // the shared expert's fixed plans; on one GPU, the side stream
+     const scratch: Scratch = .{ .plan = b.plan, .act = b.act, .sact = b.sact, .sids = b.sids, .ck4 = b.ck4, .shared_plan = if (window) b.latentPlan(c, rows) else null };
+-    // the dense projections share the lane partials and the e4m3 rows with lt.into and lt.out: not beside them
+-    const side = if (window and f.tp == null and dense == null) f.side else null;
++    // dense shared expert overlaps on the side stream when clusters avoid lane_part and ck8 has its own side buffer
++    const dense_side_ok = o.k.modelopt != null and o.k.modelopt.?.lane.clusters and (!c.ck or b.side_ck8 != 0);
++    const side = if (window and f.tp == null and (dense == null or dense_side_ok)) f.side else null;
+     if (side) |sd| {
+         try sd.fork.record(o.s);
+         try sd.s.wait(sd.fork);
+-        const so: kern.Ops = .{ .k = o.k, .s = sd.s };
+-        try sharedRows(so, lt.t, scratch, b.y, rows, own, c, sh);
++        const so: kern.Ops = .{ .k = o.k, .s = sd.s, .ck8 = b.side_ck8 };
++        if (dense) |d| try denseRows(so, fns, d, b.y, rows, c, sh) else try sharedRows(so, lt.t, scratch, b.y, rows, own, c, sh);
+         try sd.join.record(sd.s);
+     }
+     try route(f, m, b.y, rows);
+     try f.mark(.route);
+-    try o.linear().decode(o.s, lt.into, .{ .x = b.y, .part = o.part }, b.lat, rows);
++    if (rows >= cuda.ck.prompt_tokens) {
++        try o.linear().prompt(o.s, lt.into, .{ .x = b.y, .part = o.part }, b.lat, rows);
++    } else {
++        try o.linear().decode(o.s, lt.into, .{ .x = b.y, .part = o.part }, b.lat, rows);
++    }
+     if (f.tp != null) try worker.send(f, lt.id, rows); // the other ranks' shares start while ours run
+     try routed(o, lt.t, scratch, b.pick, b.lat, rows, own, c, b.ymoe, sums);
+-    if (dense) |d| try denseRows(o, fns, d, b.y, rows, c, sh) else if (side == null) try sharedRows(o, lt.t, scratch, b.y, rows, own, c, sh);
++    if (side == null) {
++        if (dense) |d| try denseRows(o, fns, d, b.y, rows, c, sh) else try sharedRows(o, lt.t, scratch, b.y, rows, own, c, sh);
++    }
+     try f.mark(.experts_down);
+     // one GPU: shares interleaved by pair; ranks: each rank's rows in its own region of ymoe, in rank order
+     var share_stride: u64 = Lw;
+@@ -503,7 +510,11 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
+         a.add(int(c.latent));
+         try go(fns.combine, o.s, .{ rows, (c.latent + 255) / 256, 1 }, 256, 0, &a);
+     }
+-    try o.linear().decode(o.s, lt.out, .{ .x = b.comb, .part = o.part }, b.delta, rows);
++    if (rows >= cuda.ck.prompt_tokens) {
++        try o.linear().prompt(o.s, lt.out, .{ .x = b.comb, .part = o.part }, b.delta, rows);
++    } else {
++        try o.linear().decode(o.s, lt.out, .{ .x = b.comb, .part = o.part }, b.delta, rows);
++    }
+     if (side) |sd| { // the shared rows' first reader is the add below
+         try o.s.wait(sd.join);
+         try f.mark(.shared_wait);
+@@ -526,13 +537,22 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
+ /// ymoe's shared region (rows * own * D fp32 a pass, at least D * 2 + shared_width * 2 bytes a row on one GPU).
+ fn denseRows(o: kern.Ops, fns: Fns, d: Dense, y: u64, rows: usize, c: Config, out: u64) !void {
+     const act = out + @as(u64, rows) * c.hidden * 2;
+-    try o.linear().decode(o.s, d.up, .{ .x = y, .part = o.part }, act, rows);
++    const is_prompt = rows >= cuda.ck.prompt_tokens;
++    if (is_prompt) {
++        try o.linear().prompt(o.s, d.up, .{ .x = y, .part = o.part }, act, rows);
++    } else {
++        try o.linear().decode(o.s, d.up, .{ .x = y, .part = o.part }, act, rows);
++    }
+     const n = rows * c.shared_width;
+     var a: cuda.Args = .{};
+     a.add(act);
+     a.add(@as(i64, @intCast(n)));
+     try go(fns.relu2, o.s, .{ (n + 255) / 256, 1, 1 }, 256, 0, &a);
+-    try o.linear().decode(o.s, d.down, .{ .x = act, .part = o.part }, out, rows);
++    if (is_prompt) {
++        try o.linear().prompt(o.s, d.down, .{ .x = act, .part = o.part }, out, rows);
++    } else {
++        try o.linear().decode(o.s, d.down, .{ .x = act, .part = o.part }, out, rows);
++    }
+ }
+ 
+ /// The shared expert's pair ids for up to `rows` rows (share i % own), written once at load.
+diff --git a/zig/src/families/nemotron/cuda_state.zig b/zig/src/families/nemotron/cuda_state.zig
+index 5612828b9..5a5671369 100644
+--- a/zig/src/families/nemotron/cuda_state.zig
++++ b/zig/src/families/nemotron/cuda_state.zig
+@@ -143,7 +143,9 @@ fn scratchSizes(c: Config, nch: usize) [scratch_count]usize {
+     const sw = if (lat) c.shared_width / c.shares else 0;
+     // the checkpoint's math: e4m3 rows of the widest FP8 projection input, and a latent MoE's NVFP4 rows
+     const router_slices: usize = if (lat) latent.routerSlices(D) else if (c.bolt) glue.max_router_slices else 6;
+-    const ck8 = if (c.ck) R * @max(D, @max(xd, qd)) else 0;
++    const ck8_main = if (c.ck) std.mem.alignForward(usize, R * @max(D, @max(xd, qd)), 256) else 0;
++    const side_ck8 = if (c.ck and lat) W * @max(D, c.shared_width) else 0;
++    const ck8 = ck8_main + side_ck8;
+     const ck4 = if (c.ck and lat) @import("cuda_latent_ck.zig").rowsBytes(c, R) else 0;
+     // its passes of prompt_tokens rows or more write up's rows to ck4: bf16 activations only for the calls under them
+     const act_rows: usize = if (c.ck and lat) cuda.ck.prompt_tokens - 1 else R;
+@@ -317,6 +319,7 @@ pub const Buffers = struct {
+     sids: u64, // its shared expert's pair ids, share i % own (cuda_latent.initShareIds)
+     job: u64, // rank 0's job to the other ranks: a header and the rows their shares read (cuda_worker.zig)
+     ck8: u64, // the checkpoint's math: e4m3 rows an FP8 projection reads
++    side_ck8: u64, // dedicated e4m3 rows for a dense shared expert on the side stream during decode windows
+     ck4: u64, // and a latent MoE's NVFP4 rows (cuda_latent_ck.zig)
+     draw_rules: u64, // a batched draw's rules, one a row (32 bytes each)
+     draw_meta: u64, // its rows' positions, one a row
+@@ -339,10 +342,17 @@ pub const Buffers = struct {
+         b.state_bytes = own[0..7].*;
+         inline for (seq_fields, own, 0..) |name, n, i| @field(b, name) = if (carved != null and i < 2) carved.?.kv[i].ptr else a.take(n);
+         for (b.scratchPtrs(), scratch) |f, n| f.* = a.take(n);
++        b.side_ck8 = sideCk8Ptr(c, b.ck8);
+         b.arena = a;
+         return b;
+     }
+ 
++    fn sideCk8Ptr(c: Config, ck8: u64) u64 {
++        if (!c.ck or c.latent == 0 or c.bolt) return 0;
++        const main = std.mem.alignForward(usize, pass_rows * @max(c.hidden, @max(c.inner(), c.heads * c.head_dim)), 256);
++        return ck8 + main;
++    }
++
+     /// Its own scratch for another prompt segment, sharing `b`'s caches and state (follow); deinit frees the scratch.
+     pub fn sibling(b: *const Buffers, d: *const cuda.Driver, c: Config, nch: usize) !Buffers {
+         const scratch = scratchSizes(c, nch);
+@@ -352,6 +362,7 @@ pub const Buffers = struct {
+         s.carved = null; // the owner gives its planes back
+         s.arena = .{ .buf = try cuda.DeviceBuffer.alloc(d, total) };
+         for (s.scratchPtrs(), scratch) |f, n| f.* = s.arena.take(n);
++        s.side_ck8 = sideCk8Ptr(c, s.ck8);
+         // the shared expert's plans and pair ids are written once, by the owner's load (initShared)
+         s.shared = b.shared;
+         s.sids = b.sids;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index c6a43dc95..6494f94e6 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -193,6 +193,9 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_NEMOTRON_RANK", .scope = .nemotron, .kind = .u32, .forms = "a whole rank from 0", .flag = "--rank", .retire = alias_retire },
+     .{ .name = "TF_NEMOTRON_WORLD", .scope = .nemotron, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
+     .{ .name = "TF_NEMOTRON_WIDE_ROUNDS", .scope = .nemotron, .kind = .flag, .forms = "0 or 1 (default 0)" },
++    .{ .name = "TF_NEMOTRON_PROMPT_BF16", .scope = .nemotron, .kind = .flag, .forms = "0 or 1 (1 enables sm_12x 128x128 BF16 prompt tiles; default 1)" },
++    .{ .name = "TF_NEMOTRON_PDL", .scope = .nemotron, .kind = .flag, .forms = "0 or 1 (1 enables Blackwell programmatic dependent launch on qmmf decode lanes; default 1)" },
++    .{ .name = "TF_NEMOTRON_FUSED_SPLIT", .scope = .nemotron, .kind = .flag, .forms = "0 or 1 (1 fuses split-K cluster calls on wide BF16 projections; default 0)" },
+     .{ .name = "TF_GLM_HOST_CACHE", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_GLM_VISION_HOST", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_GLM_VISION_FUSED", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
+diff --git a/zig/src/platform/environment_valid_cases.zig b/zig/src/platform/environment_valid_cases.zig
+index 430c47ede..41b7f7357 100644
+--- a/zig/src/platform/environment_valid_cases.zig
++++ b/zig/src/platform/environment_valid_cases.zig
+@@ -115,6 +115,12 @@ pub const valid = [_]Case{
+     .{ .name = "TF_NEMOTRON_WORLD", .raw = "4294967295", .n = 4294967295 },
+     .{ .name = "TF_NEMOTRON_WIDE_ROUNDS", .raw = "0", .n = 0 },
+     .{ .name = "TF_NEMOTRON_WIDE_ROUNDS", .raw = "1", .n = 1 },
++    .{ .name = "TF_NEMOTRON_PROMPT_BF16", .raw = "0", .n = 0 },
++    .{ .name = "TF_NEMOTRON_PROMPT_BF16", .raw = "1", .n = 1 },
++    .{ .name = "TF_NEMOTRON_PDL", .raw = "0", .n = 0 },
++    .{ .name = "TF_NEMOTRON_PDL", .raw = "1", .n = 1 },
++    .{ .name = "TF_NEMOTRON_FUSED_SPLIT", .raw = "0", .n = 0 },
++    .{ .name = "TF_NEMOTRON_FUSED_SPLIT", .raw = "1", .n = 1 },
+     .{ .name = "TF_ROCE_HCA", .raw = "rocep1s0f0,rocep1s0f1", .n = 2 },
+     .{ .name = "TF_ROCE_HCA", .raw = "=mlx5_0:1", .n = 1 },
+     .{ .name = "TF_DRAMA_PREFILL_ROWS", .raw = " 128 ", .n = 128 },

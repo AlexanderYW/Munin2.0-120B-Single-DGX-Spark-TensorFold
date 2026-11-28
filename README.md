@@ -4,42 +4,42 @@ Serve **Munin 2.0** from Danish Foundation Models on a single NVIDIA DGX Spark (
 OpenAI-compatible API. The checkpoint is [`danish-foundation-models/munin-2.0-nvfp4`](https://huggingface.co/danish-foundation-models/munin-2.0-nvfp4)
 at revision `587a57d0`. Munin 2.0 is a Danish-and-English reasoning model with the Nemotron 3 Super 120B-A12B
 architecture (Nemotron-H: Mamba-2, attention and a latent MoE). The recipe serves it with [TensorFold](https://github.com/ashhart/TensorFold)'s Zig engine,
-`tensorfold-native` (release [v1.3.5](https://github.com/ashhart/TensorFold/releases/tag/v1.3.5), commit `02b324ae`),
-plus the two patches in [`patches/`](patches/README.md), inside NVIDIA's PyTorch container. It uses one GPU and drafts
+`tensorfold-native` (release [v1.3.6](https://github.com/ashhart/TensorFold/releases/tag/v1.3.6), commit `f56b1420`),
+plus the five patches in [`patches/`](patches/README.md), inside NVIDIA's PyTorch container. It uses one GPU and drafts
 with the checkpoint's own MTP head.
 
 ```bash
-./start.sh       # build the image, download the checkpoint (~80 GB), serve on port 8888, smoke test
+./start.sh              # build the image, download the checkpoint (~80 GB), serve exact (lossless) on port 8888
+./start.sh --ultrafast  # opt-in lossy verify MoE budgeting + relaxed speculative acceptance
 ./stop.sh
 ```
 
 ## Why the patches
 
 TensorFold serves this architecture from NVIDIA's Nemotron 3.5 Super VL NVFP4 export. Munin's ModelOpt
-`MIXED_PRECISION` export keeps three parts in other formats, and stock v1.3.5 refuses all three at load:
+`MIXED_PRECISION` export keeps three parts in other formats, and stock v1.3.6 refuses all three at load:
 
 - the MoE shared expert in FP8 (bf16 or NVFP4 in a few layers) instead of NVFP4
 - the whole MTP layer in bf16, including its 512 routed experts
 - `lm_head` in bf16 instead of FP8
 
-[`patches/README.md`](patches/README.md) describes the changes. In short:
+[`patches/README.md`](patches/README.md) describes all five patches. In short:
 
-- the shared expert runs as two dense projections in their stored formats
-- the bf16 MTP experts run on TensorFold's existing grouped bf16 kernels
-- the draft head reads bf16 rows
-
-Nothing is converted or re-quantized; every tensor is read as stored.
+- **Compatibility (`0001`–`0002`):** runs the shared expert as two dense projections in their stored formats, supports bf16 MTP routed experts, and reads bf16 rows for the draft head.
+- **Lossless Blackwell/Spark speed (`0003`):** enables the summed routed-expert prompt path on all 40 MoE layers, overlaps decode-window dense shared experts on the side stream, enables bf16 prefill GEMM tiles (`TF_NEMOTRON_PROMPT_BF16=1`) and PDL (`TF_NEMOTRON_PDL=1`), and adds an unclustered 128×128 FP8 prompt tile for Mamba `in_proj`.
+- **NVFP4 MTP + Danish draft IDs (`0004`):** quantizes the bf16 MTP layer and draft head to W4A16 NVFP4 on GPU at load (`TF_NEMOTRON_MTP_QUANT=nvfp4`, saving ~4.4 GiB and ~3.6× MTP bandwidth) and loads an 88,512-token Danish+English+code `draft_ids` list ([`scripts/munin-draft-ids.txt`](scripts/munin-draft-ids.txt)) so Danish prompts stay on the fast draft head instead of falling back to the 1.07 GiB bf16 `lm_head`. Drafts are still verified against the exact target model, so target replies remain lossless (set `TF_NEMOTRON_MTP_QUANT=bf16` to keep the stored bf16 MTP weights).
+- **Opt-in `--ultrafast` (`0005`):** disabled by default (`PROFILE=exact`). When enabled with `--ultrafast` / `PROFILE=ultrafast`, activates verify-time MoE expert-union budgeting and GPU-side relaxed speculative acceptance for higher decode speed at a small quality trade-off.
 
 ## What it serves
 
 | | |
 | --- | --- |
 | Model | `munin-2.0` (`SERVED_NAME`), `danish-foundation-models/munin-2.0-nvfp4@587a57d0`, 75 GiB of safetensors |
-| Weights in memory | 78.56 GiB as the engine reports it (72.45 GiB with `DRAFTS=0`: the MTP layer is 6.1 GiB); load takes about 90 s from the page cache |
+| Weights in memory | 74.44 GiB with default W4A16 NVFP4 MTP (78.56 GiB with `TF_NEMOTRON_MTP_QUANT=bf16`, 72.45 GiB with `DRAFTS=0`); load takes ~68–76 s from the page cache |
 | Window | 131,072 tokens (`CONTEXT`, the model's `max_position_embeddings`); 9 KiB of KV a token (8 of 88 blocks are attention) |
-| Streams | up to 4 at once (`PARALLEL`), sharing a page pool; 23 GiB of the Spark stays available with the server up |
+| Streams | up to 4 at once (`PARALLEL`), sharing a page pool; ~30 GiB left after the 8 GiB reserve (49 prompt-cache slots, 16 GiB cache) |
 | Precision | `--precision checkpoint` (default): e4m3 rows into the FP8 layers and NVFP4 rows into the NVFP4 experts, as vLLM runs this checkpoint on Blackwell. `PRECISION=full` uses bf16 rows throughout |
-| Drafts | MTP (the checkpoint's own bf16 head) plus TensorFold's context copies. `DRAFTS=0` turns them off. Drafts are verified, so replies are the same either way |
+| Drafts | MTP (quantized to W4A16 NVFP4 at load by default, with an 88,512-token Danish+English+code draft head) plus TensorFold's context copies. `DRAFTS=0` turns them off. In `exact` mode drafts are verified against the exact bf16 target head, so replies are token-identical |
 | Chat | the checkpoint's template: reasoning on by default (`reasoning_content`), `chat_template_kwargs: {"enable_thinking": false}` per request or `THINKING=0`; tool calls; structured output (libtfgrammar) |
 | Sampling | temperature 0.8, top_p 0.95 by default (the model card's); a request's own values win |
 
@@ -65,37 +65,35 @@ Measured on one DGX Spark (GB10, 121 GiB visible) with `python3 tools/bench.py`:
 - Decode speed is the server's own `tokens_per_second`, with the first token excluded.
 - Aggregate is the sum over the concurrent streams.
 
-Decode with MTP drafts, `--precision checkpoint` (the defaults):
+Decode with MTP drafts, `--precision checkpoint` on v1.3.6 (`exact` lossless default, patches `0001`–`0004`):
 
 | Prompt | 1 stream, greedy | 4 streams, greedy (aggregate) | 1 stream, T=0.8 | 4 streams, T=0.8 (aggregate) | Accepted tokens a round (greedy, 1 stream) |
 | --- | --- | --- | --- | --- | --- |
-| Danish prose | 26.7 tok/s | 80.1 tok/s | 24.3 tok/s | 58.3 tok/s | 2.31 |
-| English prose | 31.8 tok/s | 104.3 tok/s | 30.6 tok/s | 66.5 tok/s | 2.64 |
-| Python code | 39.5 tok/s | 133.5 tok/s | 39.8 tok/s | 81.7 tok/s | 3.94 |
+| Danish prose | 30.4 tok/s | 82.9 tok/s | 28.7 tok/s | 63.2 tok/s | 2.23 |
+| English prose | 34.3 tok/s | 116.8 tok/s | 31.6 tok/s | 69.5 tok/s | 2.64 |
+| Python code | 42.3 tok/s | 145.2 tok/s | 41.9 tok/s | 88.9 tok/s | 3.82 |
 
-The greedy columns and the `checkpoint` prefill column were measured on v1.3.5. The T=0.8 columns, the `DRAFTS=0`,
-`MTP_DRAFTS=3` and `PRECISION=full` figures were measured on v1.3.4. That release's greedy decode was within 1% on one
-stream (26.8 / 31.5 / 39.4 tok/s) and 78.5 / 96.5 / 133.0 tok/s across four.
+Opt-in `--ultrafast` (`PROFILE=ultrafast`, patch `0005`: verify-time MoE expert-union budgeting + GPU relaxed acceptance, small quality trade-off):
 
-Without drafts (`DRAFTS=0`) every prompt decodes at 16.6 tok/s on one stream and 60.1 tok/s across four. MTP
-therefore gives 1.6x on Danish, 1.9x on English and 2.4x on code. Danish accepts fewer drafts than English, which is
-part of why it is the slowest of the three. `MTP_DRAFTS=3` (the model card's vLLM setting) measured within noise of
-the engine's own cost-based depth (26.8 / 30.4 / 38.1 tok/s on one stream), so the default leaves it unset.
-`PRECISION=full` decodes about the same (24.8 / 30.3 / 38.5 tok/s).
+| Prompt | 1 stream, greedy | 4 streams, greedy (aggregate) | 1 stream, T=0.8 | 4 streams, T=0.8 (aggregate) | Accepted tokens a round (greedy, 1 stream) |
+| --- | --- | --- | --- | --- | --- |
+| Danish prose | 33.4 tok/s | 105.7 tok/s | 29.6 tok/s | 87.4 tok/s | 2.46 |
+| English prose | 40.6 tok/s | 125.0 tok/s | 35.6 tok/s | 100.1 tok/s | 3.05 |
+| Python code | 49.5 tok/s | 132.3 tok/s | 49.5 tok/s | 119.1 tok/s | 3.94 |
+
+Compared to the earlier v1.3.4/v1.3.5 baseline (patches `0001`–`0002` only: greedy 1s 26.7 / 31.8 / 39.5, 4s 80.1 / 104.3 / 133.5; T=0.8 1s 24.3 / 30.6 / 39.8, 4s 58.3 / 66.5 / 81.7), lossless `exact` gains +7–18% on 1-stream decode and +4–12% on 4-stream decode while freeing 4.1 GiB of memory; opt-in `--ultrafast` gains +22–28% on 1-stream decode and +46–51% on 4-stream T=0.8 decode.
+
+Without drafts (`DRAFTS=0`, measured on v1.3.4) every prompt decodes at 16.6 tok/s on one stream and 60.1 tok/s across four. `MTP_DRAFTS=3` (the model card's vLLM setting) measured within noise of the engine's own cost-based depth, so the default leaves it unset. `PRECISION=full` decodes about the same (24.8 / 30.3 / 38.5 tok/s on baseline).
 
 Cold prefill (fresh random Danish and English text every run, nothing resumed from the prompt cache):
 
-| Prompt | `checkpoint` (default) | `full` |
-| --- | --- | --- |
-| 5.5k tokens | 2.89 s, 1,901 tok/s | 4.57 s, 1,206 tok/s |
-| 22k tokens | 12.38 s, 1,767 tok/s | 18.03 s, 1,224 tok/s |
-| 88k tokens | 55.18 s, 1,593 tok/s | |
+| Prompt | `checkpoint` (v1.3.6, patches `0001`–`0004`) | `checkpoint` (v1.3.5 baseline) | `full` (v1.3.4 baseline) |
+| --- | --- | --- | --- |
+| 5.5k tokens | 2.44 s, 2,278 tok/s (+19.8%) | 2.89 s, 1,901 tok/s | 4.57 s, 1,206 tok/s |
+| 22k tokens | 9.79 s, 2,248 tok/s (+27.2%) | 12.38 s, 1,767 tok/s | 18.03 s, 1,224 tok/s |
+| 88k tokens | 43.39 s, 2,023 tok/s (+27.0%) | 55.18 s, 1,593 tok/s | |
 
-On v1.3.4 the long prompts were 7–9% faster (22k: 11.32 s, 88k: 51.24 s). The likely cause, not isolated: v1.3.5 fills a new prompt in chunks of up
-to 4,096 tokens between other streams' decode rounds (TensorFold #4700), so a long prompt no longer stalls replies
-already streaming.
-
-Time to first token on the short decode prompts is 0.1 s for one stream and about 0.3 s for four. A later turn of
+Time to first token on the short decode prompts is 0.08–0.10 s for one stream and 0.24–0.31 s for four. A later turn of
 the same conversation resumes from the prompt cache.
 
 ## Settings
@@ -106,11 +104,15 @@ Everything lives in [`scripts/config.sh`](scripts/config.sh). The environment wi
 | Setting | Default | |
 | --- | --- | --- |
 | `PORT`, `HOST`, `SERVED_NAME` | 8888, 0.0.0.0, munin-2.0 | |
+| `PROFILE` | exact | `exact` (lossless default) or `ultrafast` (`./start.sh --ultrafast`, opt-in lossy verify) |
 | `CONTEXT` | 131072 | at most 131072 |
 | `PARALLEL` | 4 | 1 to 16; a cap: streams take KV pages as they need them |
 | `MAX_TOKENS` | 32768 | reasoning and answer together |
 | `THINKING` | 1 | the chat template's `enable_thinking` default |
 | `DRAFTS`, `MTP_DRAFTS` | 1, unset | `--no-drafts`; `--mtp-drafts N` caps drafts a round |
+| `TF_NEMOTRON_MTP_QUANT` | nvfp4 | W4A16 NVFP4 GPU quantization of bf16 MTP + draft head at load (`bf16` keeps stored bf16) |
+| `TF_NEMOTRON_DRAFT_IDS` | `/opt/tensorfold/share/munin-draft-ids.txt` | 88,512 Danish+English+code IDs (`full` or unset for stock 49k) |
+| `TF_NEMOTRON_PROMPT_BF16`, `TF_NEMOTRON_PDL` | 1, 1 | bf16 prefill GEMM tiles and sm_90+ PDL (lossless) |
 | `PRECISION` | checkpoint | or `full` |
 | `TEMPERATURE`, `TOP_P`, `TOP_K` | 0.8, 0.95, 0 | |
 | `TENSORFOLD_API_KEY` | unset | require a bearer token; without it the server warns that a non-loopback port is open |
@@ -121,7 +123,7 @@ Extra `tensorfold-native serve` arguments go after the defaults and win: `./star
 
 ## Disk
 
-The image (`tensorfold-munin2:v1.3.5-02b324a`) adds about 1 GB to NVIDIA's `pytorch:26.07-py3` base. The checkpoint
+The image (`tensorfold-munin2:v1.3.6-f56b142`) adds about 1 GB to NVIDIA's `pytorch:26.07-py3` base. The checkpoint
 takes 75 GiB under `HF_CACHE`. On a tight disk, run `scripts/prepare.sh --image-only` first, then
 `docker builder prune` to drop the build stage's layers, then `scripts/prepare.sh` for the download.
 

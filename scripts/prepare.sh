@@ -96,8 +96,9 @@ if [[ $REBUILD -eq 1 || "$built_hash" != "$PATCHES_HASH" ]]; then
   log "Building $IMAGE (TensorFold ${TF_REF:0:12}, Zig $ZIG_VERSION, patches $PATCHES_HASH)"
   ctx=$(mktemp -d "$STATE_DIR/build.XXXXXX")
   trap 'rm -rf -- "$ctx"' EXIT
-  mkdir -p "$ctx/patches"
+  mkdir -p "$ctx/patches" "$ctx/share"
   compgen -G 'patches/*.patch' >/dev/null && cp -- patches/*.patch "$ctx/patches/"
+  [[ -f scripts/munin-draft-ids.txt ]] && cp -- scripts/munin-draft-ids.txt "$ctx/share/munin-draft-ids.txt"
   nocache=(); [[ $REBUILD -eq 1 ]] && nocache=(--no-cache)
   docker build ${DOCKER_BUILD_ARGS:-} "${nocache[@]}" -t "$IMAGE" --build-arg BASE_IMAGE="$BASE_IMAGE" \
     --build-arg TF_REPO="$TF_REPO" --build-arg TF_REF="$TF_REF" \
@@ -144,6 +145,7 @@ RUN mkdir -p /opt/tensorfold/share/doc/tensorfold && cd /tensorfold && \
 
 FROM ${BASE_IMAGE}
 COPY --from=build /opt/tensorfold /opt/tensorfold
+COPY share /opt/tensorfold/share
 # the engine looks for libtfgrammar.so in <binary dir>/../lib, i.e. next to native/bin
 COPY --from=grammar /opt/tfrel/lib/libtfgrammar.so /opt/tensorfold/native/lib/libtfgrammar.so
 COPY --from=grammar /opt/tfrel/LICENSES /opt/tensorfold/share/doc/tensorfold/LICENSES-grammar
@@ -157,9 +159,10 @@ DOCKERFILE
 else
   log "Image $IMAGE already built with patches $PATCHES_HASH"
 fi
-docker run --rm --network none --entrypoint test "$IMAGE" -x /opt/tensorfold/native/bin/tensorfold-native ||
-  die "$IMAGE has no tensorfold-native"
-log "Image $IMAGE: tensorfold-native, kernel set present"
+docker run --rm --network none --entrypoint sh "$IMAGE" -c \
+  'test -x /opt/tensorfold/native/bin/tensorfold-native && test -s /opt/tensorfold/share/munin-draft-ids.txt' ||
+  die "$IMAGE is missing tensorfold-native or /opt/tensorfold/share/munin-draft-ids.txt"
+log "Image $IMAGE: tensorfold-native, kernel set and Danish draft_ids present"
 if (( IMAGE_ONLY )); then log "--image-only: done; run scripts/prepare.sh again for the checkpoint"; exit 0; fi
 
 command -v hf >/dev/null || warn "host 'hf' CLI not found, downloading from inside the container"
