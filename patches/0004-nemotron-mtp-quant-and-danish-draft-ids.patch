@@ -1,0 +1,615 @@
+diff --git a/zig/kernels/cuda/modelopt_pack.cu b/zig/kernels/cuda/modelopt_pack.cu
+index 000c83435..6c46b7ddd 100644
+--- a/zig/kernels/cuda/modelopt_pack.cu
++++ b/zig/kernels/cuda/modelopt_pack.cu
+@@ -1,7 +1,11 @@
+ // ModelOpt tensors as stored into the layouts qmmf, prompt16 and nvfp4_experts read (host twins in zig/src/cuda).
+ 
++#include <cuda_bf16.h>
++#include <math.h>
+ #include <stdint.h>
+ 
++#include "nvfp4q.cuh"
++
+ namespace {
+ 
+ // The k of byte `b` of `lane` in a 64-input FP8 group's 16 bytes a lane (fp8.zig kin).
+@@ -106,3 +110,64 @@ extern "C" __global__ void __launch_bounds__(144) tf_pack_fp4_experts(const uint
+     dst[w] = word;
+   }
+ }
++
++// Per-group max(|x|) over `rows_per_group * k` bf16 values (k % 8 == 0): one 256-thread block per group.
++extern "C" __global__ void __launch_bounds__(256) tf_bf16_amax_rows(const __nv_bfloat16* __restrict__ src,
++                                                                    int rows_per_group, int k,
++                                                                    float* __restrict__ amax_out) {
++  __shared__ float warp_max[8];
++  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++  const long long elems = static_cast<long long>(rows_per_group) * k;
++  const uint4* base = reinterpret_cast<const uint4*>(src + static_cast<long long>(blockIdx.x) * elems);
++  const long long vecs = elems >> 3;
++  float mx = 0.0f;
++  for (long long i = tid; i < vecs; i += 256) {
++    const uint4 v = base[i];
++    const __nv_bfloat16* p = reinterpret_cast<const __nv_bfloat16*>(&v);
++#pragma unroll
++    for (int j = 0; j < 8; ++j) mx = fmaxf(mx, fabsf(__bfloat162float(p[j])));
++  }
++#pragma unroll
++  for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
++  if (lane == 0) warp_max[warp] = mx;
++  __syncthreads();
++  if (tid == 0) {
++    float best = warp_max[0];
++#pragma unroll
++    for (int w = 1; w < 8; ++w) best = fmaxf(best, warp_max[w]);
++    amax_out[blockIdx.x] = best;
++  }
++}
++
++// Quantize bf16 [groups][rows_per_group][k] to NVFP4 codes [..][k/2] and e4m3 scales [..][k/16] using per-group amax.
++extern "C" __global__ void __launch_bounds__(128) tf_bf16_quant_nvfp4(const __nv_bfloat16* __restrict__ src,
++                                                                      int rows_per_group, int k, int groups,
++                                                                      const float* __restrict__ amax_in,
++                                                                      uint8_t* __restrict__ codes,
++                                                                      uint8_t* __restrict__ scales) {
++  const long long blocks_per_group = static_cast<long long>(rows_per_group) * (k / 16);
++  const long long total = static_cast<long long>(groups) * blocks_per_group;
++  const long long i = static_cast<long long>(blockIdx.x) * 128 + threadIdx.x;
++  if (i >= total) return;
++  const int grp = static_cast<int>(i / blocks_per_group);
++  const float amax_g = amax_in[grp];
++  const float g = amax_g > 0.0f ? (2688.0f / amax_g) : 0.0f;  // 6.0 * 448.0 = 2688.0
++  const uint4* sp = reinterpret_cast<const uint4*>(src + i * 16);
++  const uint4 v0 = sp[0], v1 = sp[1];
++  const __nv_bfloat16* b0 = reinterpret_cast<const __nv_bfloat16*>(&v0);
++  const __nv_bfloat16* b1 = reinterpret_cast<const __nv_bfloat16*>(&v1);
++  float f[16];
++  float amax = 0.0f;
++#pragma unroll
++  for (int j = 0; j < 8; ++j) {
++    f[j] = __bfloat162float(b0[j]);
++    f[j + 8] = __bfloat162float(b1[j]);
++    amax = fmaxf(amax, fmaxf(fabsf(f[j]), fabsf(f[j + 8])));
++  }
++  const nvfp4q::Scale sc = nvfp4q::block_scale(amax, g);
++  uint32_t w[2] = {0u, 0u};
++#pragma unroll
++  for (int j = 0; j < 16; ++j) w[j / 8] |= nvfp4q::e2m1(f[j] * sc.mul) << (4 * (j % 8));
++  *reinterpret_cast<uint2*>(codes + i * 8) = make_uint2(w[0], w[1]);
++  scales[i] = static_cast<uint8_t>(sc.sf8);
++}
+diff --git a/zig/src/cuda/modelopt.zig b/zig/src/cuda/modelopt.zig
+index 4338ef4db..e72f55b93 100644
+--- a/zig/src/cuda/modelopt.zig
++++ b/zig/src/cuda/modelopt.zig
+@@ -24,6 +24,8 @@ pub const Packer = struct {
+     fp4_words: Function,
+     fp4_scales: Function,
+     fp4_experts: Function,
++    bf16_amax: Function,
++    bf16_quant_nvfp4: Function,
+ 
+     pub fn load(d: *const Driver) !Packer {
+         if (!kernels.available) return error.BuiltWithoutKernels;
+@@ -36,6 +38,8 @@ pub const Packer = struct {
+             .fp4_words = try mod.function("tf_pack_fp4_words"),
+             .fp4_scales = try mod.function("tf_pack_fp4_scales"),
+             .fp4_experts = try mod.function("tf_pack_fp4_experts"),
++            .bf16_amax = try mod.function("tf_bf16_amax_rows"),
++            .bf16_quant_nvfp4 = try mod.function("tf_bf16_quant_nvfp4"),
+         };
+     }
+ 
+@@ -79,6 +83,30 @@ pub const Packer = struct {
+         for ([_]usize{ n, ks, k0, k, parts, m }) |v| a.add(@as(i32, @intCast(v)));
+         try launch_.launch(p.fp4_experts, .{ .grid = .{ .x = @intCast(k / 32), .y = @intCast(n / 32), .z = @intCast(count) }, .block = .{ .x = 144 } }, s, &a);
+     }
++
++    /// Per-group max(|x|) of bf16 [groups][rows_per_group][k] into fp32 `amax_out` [groups].
++    pub fn bf16Amax(p: *const Packer, s: Stream, src: u64, groups: usize, rows_per_group: usize, k: usize, amax_out: u64) !void {
++        if (groups == 0 or rows_per_group == 0 or k % 8 != 0) return error.UnexpectedTensor;
++        var a: launch_.Args = .{};
++        a.add(src);
++        a.add(@as(i32, @intCast(rows_per_group)));
++        a.add(@as(i32, @intCast(k)));
++        a.add(amax_out);
++        try launch_.launch(p.bf16_amax, .{ .grid = .{ .x = @intCast(groups) }, .block = .{ .x = 256 } }, s, &a);
++    }
++
++    /// Quantize bf16 [groups][rows_per_group][k] to NVFP4 codes and e4m3 scales using per-group `amax_in`.
++    pub fn bf16QuantNvfp4(p: *const Packer, s: Stream, src: u64, groups: usize, rows_per_group: usize, k: usize, amax_in: u64, codes: u64, scales: u64) !void {
++        if (groups == 0 or rows_per_group == 0 or k % 16 != 0) return error.UnexpectedTensor;
++        const blocks: usize = groups * rows_per_group * (k / 16);
++        var a: launch_.Args = .{};
++        a.add(src);
++        for ([_]usize{ rows_per_group, k, groups }) |v| a.add(@as(i32, @intCast(v)));
++        a.add(amax_in);
++        a.add(codes);
++        a.add(scales);
++        try launch_.launch(p.bf16_quant_nvfp4, .{ .grid = .{ .x = @intCast((blocks + 127) / 128) }, .block = .{ .x = 128 } }, s, &a);
++    }
+ };
+ 
+ /// The lane matmul's view of a packed per-tensor FP8 projection.
+diff --git a/zig/src/families/nemotron/cuda_costs.zig b/zig/src/families/nemotron/cuda_costs.zig
+index 8aba3a849..592c59da5 100644
+--- a/zig/src/families/nemotron/cuda_costs.zig
++++ b/zig/src/families/nemotron/cuda_costs.zig
+@@ -32,7 +32,8 @@ const Timer = struct {
+ fn keyParts(e: *Engine, h: *Head, v: Vocab, name: []u8, shape: []u8) ![3][]const u8 {
+     const c = e.c;
+     const gpu = e.ctx.name(name) catch "gpu";
+-    const at = try std.fmt.bufPrint(shape, "sm{d} cuda{d} {d}/{d}/{d}/{d}/{d} draft{d} {s}{s}", .{ try e.ctx.capability(), try e.ctx.d.version(), c.layers, c.hidden, c.vocab, c.experts, e.max_len, h.width(v), if (e.k.triton != null) "captured" else "own", if (c.format == .modelopt) " modelopt" else "" });
++    const mtp_q = if (@import("cuda_modelopt.zig").mtpQuantNvfp4()) " mtp4" else "";
++    const at = try std.fmt.bufPrint(shape, "sm{d} cuda{d} {d}/{d}/{d}/{d}/{d} draft{d} {s}{s}{s}", .{ try e.ctx.capability(), try e.ctx.d.version(), c.layers, c.hidden, c.vocab, c.experts, e.max_len, h.width(v), if (e.k.triton != null) "captured" else "own", if (c.format == .modelopt) " modelopt" else "", mtp_q });
+     return .{ "nemotron-cuda", gpu, at };
+ }
+ 
+diff --git a/zig/src/families/nemotron/cuda_lanes.zig b/zig/src/families/nemotron/cuda_lanes.zig
+index da0bdcba8..4228c9d67 100644
+--- a/zig/src/families/nemotron/cuda_lanes.zig
++++ b/zig/src/families/nemotron/cuda_lanes.zig
+@@ -183,7 +183,9 @@ pub const Cuda = struct {
+         const h = self.head orelse return;
+         self.e.bind(&self.e.own);
+         const m = try costs.measure(self.gpa, io, self.e, h, model_dir);
+-        const shared = m.full orelse m.subset; // a shared round's streams may draft on either head: priced as the dearer
++        // when a custom draft vocabulary or NVFP4 MTP quant is active, target languages stay on the subset head
++        const use_subset = std.c.getenv("TF_NEMOTRON_DRAFT_IDS") != null or @import("cuda_modelopt.zig").mtpQuantNvfp4();
++        const shared = if (use_subset) m.subset else (m.full orelse m.subset);
+         self.cost_count = 0;
+         for (1..shared.rows + 1) |w| {
+             self.costs[self.cost_count] = .{ .width = @intCast(w), .ms = shared.verify[w] };
+diff --git a/zig/src/families/nemotron/cuda_latent.zig b/zig/src/families/nemotron/cuda_latent.zig
+index 3896b5e7e..e0fab9c61 100644
+--- a/zig/src/families/nemotron/cuda_latent.zig
++++ b/zig/src/families/nemotron/cuda_latent.zig
+@@ -179,18 +179,22 @@ pub fn agree(gpa: std.mem.Allocator, io: std.Io, c: Config, g: *const cuda.tp_gr
+ 
+ /// A layer's routed and shared expert tables in the shares this rank holds.
+ pub fn tables(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8, c: Config) !Tables {
++    return tablesFor(L, ck, label, pre, c, false);
++}
++
++fn tablesFor(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8, c: Config, quant_bf16: bool) !Tables {
+     var a: [128]u8 = undefined;
+-    const r = try table(L, ck, try std.fmt.bufPrint(&a, "{s}.routed", .{label}), pre, "experts.{d}.", c.experts, c.latent, c.expert_width, c);
+-    if (try denseShared(L, ck, label, pre, c)) |d| {
++    const r = try tableFor(L, ck, try std.fmt.bufPrint(&a, "{s}.routed", .{label}), pre, "experts.{d}.", c.experts, c.latent, c.expert_width, c, quant_bf16);
++    if (try denseShared(L, ck, label, pre, c, quant_bf16)) |d| {
+         const none: kern.Experts = .{ .format = .nvfp4, .up = 0, .down = 0, .width = 0, .dims = 0, .experts = 0 };
+         return .{ .routed = r.experts, .shared = none, .ck = if (r.ck) |x| .{ .routed = x, .shared = std.mem.zeroes(cuda.ck.Layer) } else null, .dense = d };
+     }
+-    const s = try table(L, ck, try std.fmt.bufPrint(&a, "{s}.shared", .{label}), pre, "shared_experts.", 1, c.hidden, c.shared_width, c);
++    const s = try tableFor(L, ck, try std.fmt.bufPrint(&a, "{s}.shared", .{label}), pre, "shared_experts.", 1, c.hidden, c.shared_width, c, quant_bf16);
+     return .{ .routed = r.experts, .shared = s.experts, .ck = if (r.ck) |x| .{ .routed = x, .shared = s.ck.? } else null };
+ }
+ 
+ /// The shared expert as two projections when its up and down are not both NVFP4, else null (the grouped tables).
+-fn denseShared(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8, c: Config) !?Dense {
++fn denseShared(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8, c: Config, quant_bf16: bool) !?Dense {
+     var a: [128]u8 = undefined;
+     var b: [192]u8 = undefined;
+     const up_w = try ck.get(try std.fmt.bufPrint(&b, "{s}shared_experts.up_proj.weight", .{pre}));
+@@ -200,23 +204,39 @@ fn denseShared(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []con
+         std.log.err("{s}: this shared expert is stored FP8/bf16, not NVFP4; it runs on one GPU only (TF_NEMOTRON_WORLD=1)", .{pre});
+         return error.TensorParallelNotBuilt;
+     }
+-    const up = try modelopt.dense(L, ck, try std.fmt.bufPrint(&a, "{s}.shared_up", .{label}), &.{try std.fmt.bufPrint(&b, "{s}shared_experts.up_proj", .{pre})});
+-    const down = try modelopt.dense(L, ck, try std.fmt.bufPrint(&a, "{s}.shared_down", .{label}), &.{try std.fmt.bufPrint(&b, "{s}shared_experts.down_proj", .{pre})});
++    const up = if (quant_bf16)
++        try modelopt.denseNvfp4(L, ck, try std.fmt.bufPrint(&a, "{s}.shared_up", .{label}), &.{try std.fmt.bufPrint(&b, "{s}shared_experts.up_proj", .{pre})})
++    else
++        try modelopt.dense(L, ck, try std.fmt.bufPrint(&a, "{s}.shared_up", .{label}), &.{try std.fmt.bufPrint(&b, "{s}shared_experts.up_proj", .{pre})});
++    const down = if (quant_bf16)
++        try modelopt.denseNvfp4(L, ck, try std.fmt.bufPrint(&a, "{s}.shared_down", .{label}), &.{try std.fmt.bufPrint(&b, "{s}shared_experts.down_proj", .{pre})})
++    else
++        try modelopt.dense(L, ck, try std.fmt.bufPrint(&a, "{s}.shared_down", .{label}), &.{try std.fmt.bufPrint(&b, "{s}shared_experts.down_proj", .{pre})});
+     if (up.outputs() != c.shared_width or up.inputs() != c.hidden or down.outputs() != c.hidden or down.inputs() != c.shared_width) return error.SharedExpertWidth;
+     return .{ .up = up, .down = down };
+ }
+ 
+ /// A latent MoE layer: router, bias, the two latent projections and both expert tables; `id` names it in rank jobs.
+ pub fn load(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8, c: Config, id: u32) !W.MoE {
++    return loadFor(L, ck, label, pre, c, id, false);
++}
++
++fn loadFor(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8, c: Config, id: u32, quant_bf16: bool) !W.MoE {
+     var a: [128]u8 = undefined;
+     var b: [192]u8 = undefined;
+     const router = try modelopt.router(L, try std.fmt.bufPrint(&a, "{s}.router", .{label}), try ck.get(try std.fmt.bufPrint(&b, "{s}gate.weight", .{pre})), c);
+     const bias = try ck.expect(try std.fmt.bufPrint(&b, "{s}gate.e_score_correction_bias", .{pre}), .f32, &.{c.experts});
+     var m: W.MoE = .{ .router = router, .bias = try L.raw(try std.fmt.bufPrint(&a, "{s}.bias", .{label}), bias), .experts = undefined };
+-    const into = try modelopt.dense(L, ck, try std.fmt.bufPrint(&a, "{s}.into", .{label}), &.{try std.fmt.bufPrint(&b, "{s}fc1_latent_proj", .{pre})});
+-    const out = try modelopt.dense(L, ck, try std.fmt.bufPrint(&a, "{s}.out", .{label}), &.{try std.fmt.bufPrint(&b, "{s}fc2_latent_proj", .{pre})});
++    const into = if (quant_bf16)
++        try modelopt.denseNvfp4(L, ck, try std.fmt.bufPrint(&a, "{s}.into", .{label}), &.{try std.fmt.bufPrint(&b, "{s}fc1_latent_proj", .{pre})})
++    else
++        try modelopt.dense(L, ck, try std.fmt.bufPrint(&a, "{s}.into", .{label}), &.{try std.fmt.bufPrint(&b, "{s}fc1_latent_proj", .{pre})});
++    const out = if (quant_bf16)
++        try modelopt.denseNvfp4(L, ck, try std.fmt.bufPrint(&a, "{s}.out", .{label}), &.{try std.fmt.bufPrint(&b, "{s}fc2_latent_proj", .{pre})})
++    else
++        try modelopt.dense(L, ck, try std.fmt.bufPrint(&a, "{s}.out", .{label}), &.{try std.fmt.bufPrint(&b, "{s}fc2_latent_proj", .{pre})});
+     if (into.outputs() != c.latent or into.inputs() != c.hidden or out.outputs() != c.hidden or out.inputs() != c.latent) return error.UnexpectedTensor;
+-    const t = try tables(L, ck, label, pre, c);
++    const t = try tablesFor(L, ck, label, pre, c, quant_bf16);
+     m.experts = t.routed;
+     m.latent = .{ .into = into, .out = out, .t = t, .id = id };
+     return m;
+@@ -228,8 +248,9 @@ fn norm(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8,
+     return L.raw(label, try ck.expect(try std.fmt.bufPrint(&b, "{s}{s}", .{ pre, leaf }), .bf16, &.{c.hidden}));
+ }
+ 
+-/// The MTP head as stored (bf16 attention and input projection, a latent MoE).
++/// The MTP head as stored (or GPU-quantized to NVFP4 when TF_NEMOTRON_MTP_QUANT=nvfp4).
+ pub fn mtp(L: *W.Loader, ck: *core.Checkpoint, c: Config) !void {
++    const quant = modelopt.mtpQuantNvfp4();
+     var buf: [6][192]u8 = undefined;
+     var p: [128]u8 = undefined;
+     const pre = try std.fmt.bufPrint(&p, "{s}mtp.layers.", .{c.prefix()});
+@@ -239,14 +260,17 @@ pub fn mtp(L: *W.Loader, ck: *core.Checkpoint, c: Config) !void {
+         }
+     }.name;
+     const qkv = [3][]const u8{ try at(&buf[0], pre, "0.mixer.q_proj"), try at(&buf[1], pre, "0.mixer.k_proj"), try at(&buf[2], pre, "0.mixer.v_proj") };
++    const eh = if (quant) try modelopt.denseNvfp4(L, ck, "mtp.eh_proj", &.{try at(&buf[3], pre, "0.eh_proj")}) else try modelopt.dense(L, ck, "mtp.eh_proj", &.{try at(&buf[3], pre, "0.eh_proj")});
++    const att_qkv = if (quant) try modelopt.denseNvfp4(L, ck, "mtp.attn.qkv", &qkv) else try modelopt.dense(L, ck, "mtp.attn.qkv", &qkv);
++    const att_o = if (quant) try modelopt.denseNvfp4(L, ck, "mtp.attn.o", &.{try at(&buf[4], pre, "0.mixer.o_proj")}) else try modelopt.dense(L, ck, "mtp.attn.o", &.{try at(&buf[4], pre, "0.mixer.o_proj")});
+     L.w.mtp = .{
+         .enorm = try norm(L, ck, "mtp.enorm", pre, "0.enorm.weight", c),
+         .hnorm = try norm(L, ck, "mtp.hnorm", pre, "0.hnorm.weight", c),
+-        .eh_proj = try modelopt.dense(L, ck, "mtp.eh_proj", &.{try at(&buf[3], pre, "0.eh_proj")}),
++        .eh_proj = eh,
+         .attn_norm = try norm(L, ck, "mtp.attn_norm", pre, "0.norm.weight", c),
+-        .attn = .{ .qkv = try modelopt.dense(L, ck, "mtp.attn.qkv", &qkv), .o = try modelopt.dense(L, ck, "mtp.attn.o", &.{try at(&buf[4], pre, "0.mixer.o_proj")}) },
++        .attn = .{ .qkv = att_qkv, .o = att_o },
+         .moe_norm = try norm(L, ck, "mtp.moe_norm", pre, "1.norm.weight", c),
+-        .moe = try load(L, ck, "mtp.moe", try at(&buf[5], pre, "1.mixer."), c, mtp_id),
++        .moe = try loadFor(L, ck, "mtp.moe", try at(&buf[5], pre, "1.mixer."), c, mtp_id, quant),
+         .final_norm = try norm(L, ck, "mtp.final_norm", pre, "1.final_layernorm.weight", c),
+     };
+     try modelopt.fp8DraftHead(L, ck, c);
+@@ -262,12 +286,15 @@ fn expertName(buf: []u8, pre: []const u8, comptime mid: []const u8, e: usize, le
+ const Table = struct { experts: kern.Experts, ck: ?cuda.ck.Layer = null };
+ 
+ /// `count` relu^2 experts of `width` in c.shares shares; this rank's shares stacked share-major (share * count + e).
+-fn table(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8, comptime mid: []const u8, count: usize, dims: usize, width: usize, c: Config) !Table {
++fn tableFor(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8, comptime mid: []const u8, count: usize, dims: usize, width: usize, c: Config, quant_bf16: bool) !Table {
+     {
+         var nb: [192]u8 = undefined;
+         var wb: [200]u8 = undefined;
+         const first_w = try ck.get(try std.fmt.bufPrint(&wb, "{s}.weight", .{try expertName(&nb, pre, mid, 0, "up_proj")}));
+-        if (first_w.dtype == .bf16) return bf16Table(L, ck, label, pre, mid, count, dims, width, c);
++        if (first_w.dtype == .bf16) {
++            if (quant_bf16) return nvfp4FromBf16Table(L, ck, label, pre, mid, count, dims, width, c);
++            return bf16Table(L, ck, label, pre, mid, count, dims, width, c);
++        }
+     }
+     const own = c.ownShares();
+     const sw = width / c.shares;
+@@ -386,6 +413,79 @@ fn bf16Table(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const
+     return .{ .experts = layer };
+ }
+ 
++/// Quantize `count` bf16 relu^2 experts (Munin 2.0's MTP layer) on GPU to W4A16 NVFP4 (`Nvfp4Experts`), cutting
++/// MTP memory ~3.6x (~4 GiB freed) and per-draft bandwidth ~3.6x without needing calibrated activation scales.
++fn nvfp4FromBf16Table(L: *W.Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8, comptime mid: []const u8, count: usize, dims: usize, width: usize, c: Config) !Table {
++    const m = if (L.ops.k.modelopt) |*x| x else return error.ModeloptNotLoaded;
++    const own = c.ownShares();
++    const sw = width / c.shares;
++    const first = c.rank * own;
++    var layer: kern.Experts = .{ .format = .nvfp4, .up = 0, .down = 0, .width = sw, .dims = dims, .experts = count * own, .relu2 = true };
++    const gs = try L.gpa.alloc(f32, 2 * count * own);
++    defer L.gpa.free(gs);
++    var a: [128]u8 = undefined;
++    var b: [192]u8 = undefined;
++    const chunk_max: usize = 64;
++    var amax_host: [chunk_max]f32 = undefined;
++    for ([2]bool{ true, false }) |up| {
++        const file_n = if (up) width else dims;
++        const file_k = if (up) dims else width;
++        const n = if (up) sw else dims;
++        const k = if (up) dims else sw;
++        const dir: []const u8 = if (up) "up" else "down";
++        const one_e = Nvfp4Experts.bytes(1, n, k, 1);
++        const out = try L.alloc(try std.fmt.bufPrint(&a, "{s}.{s}", .{ label, dir }), one_e * count * own);
++        const passes: usize = if (up) own else 1;
++        const rows_q = if (up) sw else dims;
++        const cols_q = if (up) dims else width;
++        const bf16_per = rows_q * cols_q * 2;
++        const codes_per = rows_q * (cols_q / 2);
++        const scales_per = rows_q * (cols_q / 16);
++        const max_b = @min(count, chunk_max);
++        const bf16_sz = std.mem.alignForward(usize, max_b * bf16_per, 256);
++        const codes_sz = std.mem.alignForward(usize, max_b * codes_per, 256);
++        const scales_sz = std.mem.alignForward(usize, max_b * scales_per, 256);
++        const base = try L.tmp(bf16_sz + codes_sz + scales_sz + 256);
++        const codes_dev = base + bf16_sz;
++        const scales_dev = codes_dev + codes_sz;
++        const amax_dev = scales_dev + scales_sz;
++        for (0..passes) |pass| {
++            var e0: usize = 0;
++            while (e0 < count) : (e0 += chunk_max) {
++                const batch = @min(chunk_max, count - e0);
++                for (0..batch) |i| {
++                    const p = try modelopt.part(ck, try expertName(&b, pre, mid, e0 + i, if (up) "up_proj" else "down_proj"));
++                    if (p.kind != .bf16 or p.n != file_n or p.k != file_k) return error.UnexpectedTensor;
++                    if (up) {
++                        const r0 = (first + pass) * sw;
++                        try L.src.upload(base + i * bf16_per, p.w.bytes[r0 * dims * 2 ..][0..bf16_per]);
++                    } else {
++                        try L.src.upload(base + i * bf16_per, p.w.bytes);
++                    }
++                }
++                try L.src.flush();
++                try m.pack.bf16Amax(L.ops.s, base, batch, rows_q, cols_q, amax_dev);
++                try L.ops.download(std.mem.sliceAsBytes(amax_host[0..batch]), amax_dev);
++                try L.ops.s.synchronize();
++                try m.pack.bf16QuantNvfp4(L.ops.s, base, batch, rows_q, cols_q, amax_dev, codes_dev, scales_dev);
++                if (up) {
++                    for (0..batch) |i| gs[pass * count + e0 + i] = if (amax_host[i] > 0.0) amax_host[i] / 2688.0 else 1.0;
++                    try m.pack.fp4Experts(L.ops.s, codes_dev, scales_dev, out + (pass * count + e0) * one_e, batch, sw, dims, 0, dims, 1, 0);
++                } else {
++                    for (0..own) |s| {
++                        for (0..batch) |i| gs[count * own + s * count + e0 + i] = if (amax_host[i] > 0.0) amax_host[i] / 2688.0 else 1.0;
++                        try m.pack.fp4Experts(L.ops.s, codes_dev, scales_dev, out + (s * count + e0) * one_e, batch, dims, width, (first + s) * sw, sw, 1, 0);
++                    }
++                }
++            }
++        }
++        if (up) layer.up = out else layer.down = out;
++    }
++    layer.up_scale = try modelopt.scales(L, try std.fmt.bufPrint(&a, "{s}.up_scale", .{label}), gs[0 .. count * own]);
++    layer.down_scale = try modelopt.scales(L, try std.fmt.bufPrint(&a, "{s}.down_scale", .{label}), gs[count * own ..]);
++    return .{ .experts = layer };
++}
++
+ fn int(x: usize) c_int {
+     return @intCast(x);
+ }
+diff --git a/zig/src/families/nemotron/cuda_load.zig b/zig/src/families/nemotron/cuda_load.zig
+index 7d8317f23..930a00ffb 100644
+--- a/zig/src/families/nemotron/cuda_load.zig
++++ b/zig/src/families/nemotron/cuda_load.zig
+@@ -59,7 +59,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, ops: kern.Ops, dir: []const u8,
+         gpa.destroy(p);
+         return err;
+     };
+-    p.loader = .{ .gpa = gpa, .ops = ops, .w = &p.w, .src = &p.src.?, .scratch = scratch };
++    p.loader = .{ .gpa = gpa, .io = io, .ops = ops, .w = &p.w, .src = &p.src.?, .scratch = scratch };
+     fill(p, io, dir, c, with_mtp) catch |err| return p.fail(held, err);
+     p.finish() catch |err| return p.fail(held, err);
+     const out = p.w;
+diff --git a/zig/src/families/nemotron/cuda_modelopt.zig b/zig/src/families/nemotron/cuda_modelopt.zig
+index 99fd08d84..3ee9f052f 100644
+--- a/zig/src/families/nemotron/cuda_modelopt.zig
++++ b/zig/src/families/nemotron/cuda_modelopt.zig
+@@ -88,6 +88,65 @@ fn kernels(L: *Loader) !*const kern.Modelopt {
+     return if (L.ops.k.modelopt) |*m| m else error.ModeloptNotLoaded;
+ }
+ 
++/// Whether BF16 MTP weights and BF16 draft_head are quantized to NVFP4 on GPU at load (TF_NEMOTRON_MTP_QUANT=nvfp4).
++pub fn mtpQuantNvfp4() bool {
++    const raw = std.c.getenv("TF_NEMOTRON_MTP_QUANT") orelse return false;
++    return std.mem.eql(u8, std.mem.trim(u8, std.mem.span(raw), " \t\r\n"), "nvfp4");
++}
++
++/// Quantize a BF16 matrix already uploaded at `src` [n, k] (inside an L.tmp buffer with room for codes/scales/amax)
++/// to an `.nvfp4` lane weight on GPU.
++fn quantizeBf16At(L: *Loader, label: []const u8, base: u64, n: usize, k: usize) !kern.QLinear {
++    const m = try kernels(L);
++    const s = L.ops.s;
++    const src_bytes = std.mem.alignForward(usize, n * k * 2, 256);
++    const codes_bytes = std.mem.alignForward(usize, n * (k / 2), 256);
++    const scales_bytes = std.mem.alignForward(usize, n * (k / 16), 256);
++    const codes = base + src_bytes;
++    const scales_dev = codes + codes_bytes;
++    const amax_dev = scales_dev + scales_bytes;
++    try m.pack.bf16Amax(s, base, 1, n, k, amax_dev);
++    var amax_host: [1]f32 = .{0};
++    try L.ops.download(std.mem.sliceAsBytes(&amax_host), amax_dev);
++    try s.synchronize();
++    try m.pack.bf16QuantNvfp4(s, base, 1, n, k, amax_dev, codes, scales_dev);
++    var buf: [128]u8 = undefined;
++    const words = try L.alloc(try name(&buf, "{s}.weight", .{label}), cuda.modelopt.padded(n) * k / 2);
++    const tiles = try L.alloc(try name(&buf, "{s}.scales", .{label}), cuda.modelopt.padded(n) * k / 16);
++    try m.pack.fp4Lane(s, codes, scales_dev, words, tiles, n, k);
++    const scale: f32 = if (amax_host[0] > 0.0) amax_host[0] / 2688.0 else 1.0;
++    return .{ .nvfp4 = cuda.nvfp4.weight(words, tiles, scale, n, k) };
++}
++
++fn quantTmpBytes(n: usize, k: usize) usize {
++    return std.mem.alignForward(usize, n * k * 2, 256) +
++        std.mem.alignForward(usize, n * (k / 2), 256) +
++        std.mem.alignForward(usize, n * (k / 16), 256) + 256;
++}
++
++/// Like `dense`, but quantizes BF16 projections to NVFP4 on GPU at load (used for Munin 2.0's BF16 MTP layer).
++pub fn denseNvfp4(L: *Loader, ck: *core.Checkpoint, label: []const u8, prefixes: []const []const u8) !kern.QLinear {
++    var parts: [3]Part = undefined;
++    var n: usize = 0;
++    for (prefixes, 0..) |pre, i| {
++        parts[i] = try part(ck, pre);
++        n += parts[i].n;
++    }
++    const first = parts[0];
++    if (first.kind != .bf16) return dense(L, ck, label, prefixes);
++    for (parts[0..prefixes.len]) |p| if (p.kind != .bf16 or p.k != first.k) return error.MixedQuantization;
++    const k = first.k;
++    if (k % 64 != 0) return error.UnexpectedTensor;
++    const base = try L.tmp(quantTmpBytes(n, k));
++    var at: usize = 0;
++    for (parts[0..prefixes.len]) |p| {
++        try L.src.upload(base + at, p.w.bytes);
++        at += p.w.bytes.len;
++    }
++    try L.src.flush();
++    return quantizeBf16At(L, label, base, n, k);
++}
++
+ /// Row-stacked parts (one projection, or q, k, v) of one kind and one scale as a lane weight, packed on the GPU.
+ pub fn dense(L: *Loader, ck: *core.Checkpoint, label: []const u8, prefixes: []const []const u8) !kern.QLinear {
+     const m = try kernels(L);
+@@ -421,25 +480,63 @@ fn draftHead(L: *Loader, ck: *core.Checkpoint, c: Config) !void {
+ }
+ 
+ /// Super's head_rows: lm_head's FP8 rows for the draft ids, packed as a head of their own (the head's scales);
+-/// a bf16 lm_head (Munin 2.0) gives bf16 rows.
++/// a bf16 lm_head (Munin 2.0) gives NVFP4 rows when TF_NEMOTRON_MTP_QUANT=nvfp4, else bf16 rows.
+ pub fn fp8DraftHead(L: *Loader, ck: *core.Checkpoint, c: Config) !void {
+     const m = try kernels(L);
+-    const ids = try draft_ids.load(L.gpa, c.vocab);
+-    defer L.gpa.free(ids);
++    const loaded = try draft_ids.loadEnv(L.gpa, L.io, c.vocab);
++    defer switch (loaded) {
++        .subset => |ids| L.gpa.free(ids),
++        .full => {},
++    };
+     var buf: [192]u8 = undefined;
+     const p = try part(ck, try name(&buf, "{s}lm_head", .{c.prefix()}));
+     if (p.kind == .bf16 and p.n == c.vocab and p.k == c.hidden) {
+-        const rows = try L.staging(ids.len * p.k * 2);
+-        try W.gatherRows(L, p.w, ids, rows);
+-        const src = try L.tmp(rows.len);
+-        try L.ops.upload(src, rows);
+-        const head = try L.alloc("draft_head.weight", cuda.modelopt.padded(ids.len) * p.k * 2);
+-        try m.pack.bf16Lane(L.ops.s, src, head, ids.len, p.k);
+-        L.w.draft_head = .{ .bf16 = cuda.modelopt.bf16Weight(head, ids.len, p.k) };
+-        try W.draftIds(L, ids);
+-        L.w.draft_coverage = try .init(L.gpa, c.vocab, ids); // the whole head stays resident: streams draft on either
+-        return;
++        const quant = mtpQuantNvfp4();
++        switch (loaded) {
++            .full => {
++                if (quant) {
++                    const base = try L.tmp(quantTmpBytes(p.n, p.k));
++                    try L.src.upload(base, p.w.bytes);
++                    try L.src.flush();
++                    L.w.draft_head = try quantizeBf16At(L, "draft_head", base, p.n, p.k);
++                } else {
++                    const base = try L.tmp(p.n * p.k * 2);
++                    try L.src.upload(base, p.w.bytes);
++                    try L.src.flush();
++                    const head = try L.alloc("draft_head.weight", cuda.modelopt.padded(p.n) * p.k * 2);
++                    try m.pack.bf16Lane(L.ops.s, base, head, p.n, p.k);
++                    L.w.draft_head = .{ .bf16 = cuda.modelopt.bf16Weight(head, p.n, p.k) };
++                }
++                L.w.draft_ids = 0;
++                L.w.draft_count = p.n;
++                L.w.draft_coverage = null;
++                return;
++            },
++            .subset => |ids| {
++                const rows = try L.staging(ids.len * p.k * 2);
++                try W.gatherRows(L, p.w, ids, rows);
++                if (quant) {
++                    const base = try L.tmp(quantTmpBytes(ids.len, p.k));
++                    try L.ops.upload(base, rows);
++                    L.w.draft_head = try quantizeBf16At(L, "draft_head", base, ids.len, p.k);
++                } else {
++                    const src = try L.tmp(rows.len);
++                    try L.ops.upload(src, rows);
++                    const head = try L.alloc("draft_head.weight", cuda.modelopt.padded(ids.len) * p.k * 2);
++                    try m.pack.bf16Lane(L.ops.s, src, head, ids.len, p.k);
++                    L.w.draft_head = .{ .bf16 = cuda.modelopt.bf16Weight(head, ids.len, p.k) };
++                }
++                try W.draftIds(L, ids);
++                L.w.draft_coverage = try .init(L.gpa, c.vocab, ids); // the whole head stays resident: streams draft on either
++                return;
++            },
++        }
+     }
++    const ids = switch (loaded) {
++        .subset => |s| s,
++        .full => try draft_ids.load(L.gpa, c.vocab),
++    };
++    defer if (loaded == .full) L.gpa.free(ids);
+     if (p.kind != .fp8 or p.n != c.vocab or p.k != c.hidden) return error.UnexpectedTensor;
+     const act: f32 = if (L.ops.k.ck != null) p.act else 0;
+     if (L.ops.k.ck != null and act == 0) return error.NoInputScale;
+diff --git a/zig/src/families/nemotron/cuda_mtp.zig b/zig/src/families/nemotron/cuda_mtp.zig
+index 74136b4a5..270601026 100644
+--- a/zig/src/families/nemotron/cuda_mtp.zig
++++ b/zig/src/families/nemotron/cuda_mtp.zig
+@@ -317,7 +317,7 @@ pub const Head = struct {
+     fn sample(h: *Head, logits: u64, rule: ?u64, meta: u64, out: u64, prob: u64, j: usize, v: Vocab) !void {
+         const e = h.e;
+         const n = h.width(v);
+-        const ids: ?u64 = if (v == .subset) e.w.draft_ids else null; // the whole head's columns are the ids
++        const ids: ?u64 = if (v == .subset and e.w.draft_ids != 0) e.w.draft_ids else null; // the whole head's columns are the ids
+         if (rule) |r| return e.ops().draw(logits, n, r, meta, j - 1, out, 1, ids, prob);
+         const k = sampler.greedy_draft;
+         const count = sampler.count(k.k, n);
+@@ -395,7 +395,7 @@ pub const Head = struct {
+         const e = h.e;
+         const live = parts.len;
+         const n = h.width(v);
+-        const ids: ?u64 = if (v == .subset) e.w.draft_ids else null;
++        const ids: ?u64 = if (v == .subset and e.w.draft_ids != 0) e.w.draft_ids else null;
+         if (parts[0].rule != null) {
+             try e.ops().drawIdsRows(h.logits, n, h.rules, h.pos_slab, j - 1, h.tok_rows, live, ids, h.prob_rows);
+         } else {
+diff --git a/zig/src/families/nemotron/cuda_weights.zig b/zig/src/families/nemotron/cuda_weights.zig
+index 44a24426b..8e1b7b750 100644
+--- a/zig/src/families/nemotron/cuda_weights.zig
++++ b/zig/src/families/nemotron/cuda_weights.zig
+@@ -75,6 +75,7 @@ pub const Weights = struct {
+ 
+ pub const Loader = struct {
+     gpa: std.mem.Allocator,
++    io: ?std.Io = null,
+     ops: kern.Ops,
+     w: *Weights,
+     src: *Source,
+diff --git a/zig/src/families/nemotron/draft_ids.zig b/zig/src/families/nemotron/draft_ids.zig
+index 28b74e549..72dbb9112 100644
+--- a/zig/src/families/nemotron/draft_ids.zig
++++ b/zig/src/families/nemotron/draft_ids.zig
+@@ -20,6 +20,20 @@ pub fn load(gpa: std.mem.Allocator, vocab: usize) ![]u32 {
+     return parse(gpa, @import("nemotron_draft_ids").text, vocab);
+ }
+ 
++pub const Loaded = union(enum) { full, subset: []u32 };
++
++/// Draft vocabulary honoring TF_NEMOTRON_DRAFT_IDS ("full", a file path of whitespace-separated ids, or unset for built-in).
++pub fn loadEnv(gpa: std.mem.Allocator, io_opt: ?std.Io, vocab: usize) !Loaded {
++    const raw = std.c.getenv("TF_NEMOTRON_DRAFT_IDS") orelse return .{ .subset = try load(gpa, vocab) };
++    const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
++    if (val.len == 0) return .{ .subset = try load(gpa, vocab) };
++    if (std.mem.eql(u8, val, "full")) return .full;
++    const io = io_opt orelse return error.MissingIo;
++    const text = try std.Io.Dir.cwd().readFileAlloc(io, val, gpa, .limited(16 << 20));
++    defer gpa.free(text);
++    return .{ .subset = try parse(gpa, text, vocab) };
++}
++
+ /// The draft vocabulary as a set: a stream drafts on the subset while its context's last `recent` tokens are all in it.
+ pub const Coverage = struct {
+     pub const recent = 16;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 6494f94e6..2e8ba994b 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -196,6 +196,8 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_NEMOTRON_PROMPT_BF16", .scope = .nemotron, .kind = .flag, .forms = "0 or 1 (1 enables sm_12x 128x128 BF16 prompt tiles; default 1)" },
+     .{ .name = "TF_NEMOTRON_PDL", .scope = .nemotron, .kind = .flag, .forms = "0 or 1 (1 enables Blackwell programmatic dependent launch on qmmf decode lanes; default 1)" },
+     .{ .name = "TF_NEMOTRON_FUSED_SPLIT", .scope = .nemotron, .kind = .flag, .forms = "0 or 1 (1 fuses split-K cluster calls on wide BF16 projections; default 0)" },
++    .{ .name = "TF_NEMOTRON_MTP_QUANT", .scope = .nemotron, .kind = .word, .words = &.{ "bf16", "nvfp4" }, .forms = "bf16 or nvfp4 (nvfp4 quantizes a BF16 MTP layer and draft head to NVFP4 on GPU at load; default bf16)" },
++    .{ .name = "TF_NEMOTRON_DRAFT_IDS", .scope = .nemotron, .kind = .path, .forms = "full or a path to a whitespace-separated draft token id list (multiple of 64 ids)" },
+     .{ .name = "TF_GLM_HOST_CACHE", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_GLM_VISION_HOST", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_GLM_VISION_FUSED", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
+diff --git a/zig/src/platform/environment_valid_cases.zig b/zig/src/platform/environment_valid_cases.zig
+index 41b7f7357..a5df39497 100644
+--- a/zig/src/platform/environment_valid_cases.zig
++++ b/zig/src/platform/environment_valid_cases.zig
+@@ -121,6 +121,9 @@ pub const valid = [_]Case{
+     .{ .name = "TF_NEMOTRON_PDL", .raw = "1", .n = 1 },
+     .{ .name = "TF_NEMOTRON_FUSED_SPLIT", .raw = "0", .n = 0 },
+     .{ .name = "TF_NEMOTRON_FUSED_SPLIT", .raw = "1", .n = 1 },
++    .{ .name = "TF_NEMOTRON_MTP_QUANT", .raw = "bf16", .n = 0 },
++    .{ .name = "TF_NEMOTRON_MTP_QUANT", .raw = "nvfp4", .n = 1 },
++    .{ .name = "TF_NEMOTRON_DRAFT_IDS", .raw = "full", .n = 0 },
+     .{ .name = "TF_ROCE_HCA", .raw = "rocep1s0f0,rocep1s0f1", .n = 2 },
+     .{ .name = "TF_ROCE_HCA", .raw = "=mlx5_0:1", .n = 1 },
+     .{ .name = "TF_DRAMA_PREFILL_ROWS", .raw = " 128 ", .n = 128 },

@@ -28,25 +28,66 @@ _pin=1; [[ "$MODEL_ID" == danish-foundation-models/munin-2.0-nvfp4 ]] || _pin=0
 MODEL_REVISION="${MODEL_REVISION:-}"
 unset _pin
 CKPT_GIB=75
-WEIGHTS_GIB="${WEIGHTS_GIB:-80}"
-QUANT_LABEL="ModelOpt NVFP4 experts, FP8 / bf16 elsewhere, bf16 MTP"
+# Lossless Blackwell/Spark performance defaults (patches 0003–0004; override in env or ./.env):
+#   TF_NEMOTRON_PROMPT_BF16=1  prefill GEMM tiles for the ~115 bf16 dense projections
+#   TF_NEMOTRON_PDL=1          Programmatic Dependent Launch on sm_90+
+#   TF_NEMOTRON_FUSED_SPLIT=0  leave fused split-K off until benchmarked on GB10
+#   TF_NEMOTRON_MTP_QUANT      nvfp4 quantizes the bf16 MTP layer + draft head to W4A16 NVFP4 on GPU at load (~4.4 GiB saved)
+#   TF_NEMOTRON_DRAFT_IDS      88,512-token Danish+English+code subset baked into the image (prevents Danish lm_head fallback)
+#   TF_QMMF_HALF_BN=0          keep full BN tiles on Blackwell
+export TF_NEMOTRON_PROMPT_BF16="${TF_NEMOTRON_PROMPT_BF16:-1}"
+export TF_NEMOTRON_PDL="${TF_NEMOTRON_PDL:-1}"
+export TF_NEMOTRON_FUSED_SPLIT="${TF_NEMOTRON_FUSED_SPLIT:-0}"
+export TF_NEMOTRON_MTP_QUANT="${TF_NEMOTRON_MTP_QUANT:-nvfp4}"
+export TF_NEMOTRON_DRAFT_IDS="${TF_NEMOTRON_DRAFT_IDS:-/opt/tensorfold/share/munin-draft-ids.txt}"
+export TF_QMMF_HALF_BN="${TF_QMMF_HALF_BN:-0}"
 
-# The engine: TensorFold's Zig engine (tensorfold-native), built from TF_REPO at TF_REF (the v1.3.5 release) with patches/*.patch
+_default_weights_gib=80
+[[ "$TF_NEMOTRON_MTP_QUANT" == nvfp4 ]] && _default_weights_gib=76
+WEIGHTS_GIB="${WEIGHTS_GIB:-$_default_weights_gib}"
+unset _default_weights_gib
+if [[ "$TF_NEMOTRON_MTP_QUANT" == nvfp4 ]]; then
+  QUANT_LABEL="ModelOpt NVFP4 experts, FP8 / bf16 elsewhere, W4A16 NVFP4 MTP"
+else
+  QUANT_LABEL="ModelOpt NVFP4 experts, FP8 / bf16 elsewhere, bf16 MTP"
+fi
+
+# Serving profile (default: exact; opt-in: ultrafast via PROFILE=ultrafast or ./start.sh --ultrafast):
+#   exact      100% lossless target output (drafted == serial, concurrent == alone)
+#   ultrafast  opt-in lossy verify-time MoE expert-union budgeting + GPU relaxed speculative acceptance (patch 0005)
+PROFILE="${PROFILE:-exact}"
+apply_profile() {
+  case "$PROFILE" in
+    exact) ;;
+    ultrafast)
+      export TF_NEMOTRON_VERIFY_MOE_BUDGET="${TF_NEMOTRON_VERIFY_MOE_BUDGET:-44}"
+      export TF_NEMOTRON_VERIFY_MOE_BUDGET_MAX="${TF_NEMOTRON_VERIFY_MOE_BUDGET_MAX:-128}"
+      export TF_NEMOTRON_VERIFY_MOE_KEEP="${TF_NEMOTRON_VERIFY_MOE_KEEP:-8}"
+      export TF_NEMOTRON_VERIFY_MOE_PARSEVAL="${TF_NEMOTRON_VERIFY_MOE_PARSEVAL:-1}"
+      export TF_NEMOTRON_ACCEPT_TOPK="${TF_NEMOTRON_ACCEPT_TOPK:-3}"
+      export TF_NEMOTRON_ACCEPT_MARGIN="${TF_NEMOTRON_ACCEPT_MARGIN:-2.0}"
+      export TF_NEMOTRON_ACCEPT_SOFT="${TF_NEMOTRON_ACCEPT_SOFT:-0.35}"
+      ;;
+    *) die "PROFILE is exact or ultrafast, not $PROFILE" ;;
+  esac
+}
+
+# The engine: TensorFold's Zig engine (tensorfold-native), built from TF_REPO at TF_REF (the v1.3.7 release) with patches/*.patch
 # applied (git apply in the checkout's root), with Zig ZIG_VERSION. Text only: no image, PDF or video libraries go into the image.
 TF_REPO="${TF_REPO:-https://github.com/ashhart/TensorFold.git}"
-TF_REF="${TF_REF:-02b324ae9767253d9911d753d5c835a5070eed1b}"   # v1.3.5
+TF_REF="${TF_REF:-b336654937bfbee9035af9459f77c8d6fc8aebf1}"   # v1.3.7
 ZIG_VERSION="${ZIG_VERSION:-0.17.0}"
 ZIG_SHA256="${ZIG_SHA256:-9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8}"
 BASE_IMAGE="${BASE_IMAGE:-nvcr.io/nvidia/pytorch:26.07-py3}"
 # libtfgrammar.so (structured output, tool_choice "required" and named functions) comes prebuilt from TensorFold's own release
 # archive, checked against its SHA-256; the archive ships it with xgrammar's Apache-2.0 notices. It matches TF_REF.
-TF_RELEASE_VERSION=1.3.5
-TF_RELEASE_AARCH64_SHA256=9223b9fd3d1ab1b3f1a3493990533a2ca41f18404a882e872221fc94487ad65f
+TF_RELEASE_VERSION=1.3.7
+TF_RELEASE_AARCH64_SHA256=9487e83d63cc5c12cf86994dffa72960ecdb2b3060516ac4926603a141f39ce3
 TF_TAG="v${TF_RELEASE_VERSION}-${TF_REF:0:7}"
 IMAGE="${IMAGE:-tensorfold-munin2:${TF_TAG}}"
 image_hash() {
   ( cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
-    cat patches/*.patch 2>/dev/null
+    cat patches/*.patch scripts/munin-draft-ids.txt 2>/dev/null
     sed -n "/<<'DOCKERFILE'/,/^DOCKERFILE\$/p" scripts/prepare.sh
     echo "$TF_REPO $TF_REF zig-$ZIG_VERSION $ZIG_SHA256 $BASE_IMAGE grammar-$TF_RELEASE_VERSION-$TF_RELEASE_AARCH64_SHA256"
   ) | sha256sum | cut -c1-12

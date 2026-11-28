@@ -3,8 +3,9 @@
 # runs scripts/prepare.sh when the image or the checkpoint is not ready, launches tensorfold-native serve on port
 # 8888, waits until the OpenAI API answers, then runs a smoke test. Stop it with ./stop.sh.
 #
-# Usage: ./start.sh [restart] [extra tensorfold-native serve args]
-#   ./start.sh                         # up to 4 requests at once, a 131,072-token window, MTP drafts, reasoning on
+# Usage: ./start.sh [restart] [--exact|--ultrafast] [extra tensorfold-native serve args]
+#   ./start.sh                         # exact (lossless) profile, up to 4 requests, 131k window, NVFP4 MTP drafts, reasoning on
+#   ./start.sh --ultrafast             # opt-in lossy verify MoE budgeting + GPU relaxed speculative acceptance
 #   ./start.sh restart                 # stop, then start again; the new arguments are checked before stopping
 #   ./start.sh restart --parallel 2 --context 65536
 #   PRECISION=full ./start.sh restart  # bf16 rows into every layer instead of the checkpoint's FP8 / NVFP4 math
@@ -12,7 +13,7 @@
 #   DRY_RUN=1 ./start.sh               # print the docker command and exit
 # Extra arguments go to tensorfold-native serve after the defaults, so they win.
 # Settings, from the environment or ./.env (scripts/config.sh):
-#   serving  CONTEXT, PARALLEL, MAX_TOKENS, THINKING, DRAFTS, MTP_DRAFTS, PRECISION, TEMPERATURE, TOP_P, TOP_K, SERVED_NAME, HOST, PORT
+#   serving  PROFILE (exact | ultrafast), CONTEXT, PARALLEL, MAX_TOKENS, THINKING, DRAFTS, MTP_DRAFTS, PRECISION, TEMPERATURE, TOP_P, TOP_K, SERVED_NAME, HOST, PORT
 #   files    MODEL_ID, MODEL_REVISION, HF_CACHE, KERNEL_CACHE, STATE_DIR
 #   image    IMAGE, TF_REPO, TF_REF, ZIG_VERSION, BASE_IMAGE, CONTAINER_NAME
 #   setup    PREPARE (auto | 1 | 0), FOREGROUND=1, WAIT_TIMEOUT, DRY_RUN=1, MEM_NEED_GIB, MEM_CHECK=0
@@ -28,7 +29,16 @@ case "${1:-}" in
   restart) MODE=restart; shift ;;
   help) usage; exit 0 ;;
 esac
-for arg in "$@"; do [[ "$arg" == -h || "$arg" == --help ]] && { usage; exit 0; }; done
+USER_ARGS=()
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help) usage; exit 0 ;;
+    --exact) PROFILE=exact ;;
+    --ultrafast) PROFILE=ultrafast ;;
+    *) USER_ARGS+=("$arg") ;;
+  esac
+done
+apply_profile
 
 [[ "$CONTEXT" =~ ^[1-9][0-9]*$ && "$CONTEXT" -le 131072 ]] || die "CONTEXT is a token count up to 131072 (max_position_embeddings), not $CONTEXT"
 [[ "$PARALLEL" =~ ^([1-9]|1[0-6])$ ]] || die "PARALLEL is 1 to 16, not $PARALLEL"
@@ -43,7 +53,6 @@ SERVE_ARGS=(--context "$CONTEXT" --parallel "$PARALLEL" --max-tokens "$MAX_TOKEN
 if [[ "$THINKING" == 1 ]]; then SERVE_ARGS+=(--thinking); else SERVE_ARGS+=(--no-thinking); fi
 if [[ "$DRAFTS" != 1 ]]; then SERVE_ARGS+=(--no-drafts)
 elif [[ -n "$MTP_DRAFTS" ]]; then SERVE_ARGS+=(--mtp-drafts "$MTP_DRAFTS"); fi
-USER_ARGS=("$@")
 arg_value() {
   local flag=$1 value="" i
   local -a all=("${SERVE_ARGS[@]}" "${USER_ARGS[@]}")
@@ -71,9 +80,9 @@ source ./scripts/banner.sh
 echo
 banner
 printf '\n%s  Munin 2.0 on TensorFold v%s (%s)%s\n' "$M" "$TF_RELEASE_VERSION" "${TF_REF:0:7}" "$R"
-printf '%s  %s · %s at once · %s-token window · %s precision · drafts %s · port %s%s\n\n' "$D" "$MODEL_ID" \
-  "$(arg_value --parallel)" "$(arg_value --context)" "$(arg_value --precision)" \
-  "$( [[ "$DRAFTS" == 1 ]] && echo MTP || echo off)" "$PORT" "$R"
+printf '%s  %s · %s profile · %s at once · %s-token window · %s precision · drafts %s · port %s%s\n\n' "$D" "$MODEL_ID" \
+  "$PROFILE" "$(arg_value --parallel)" "$(arg_value --context)" "$(arg_value --precision)" \
+  "$( [[ "$DRAFTS" == 1 ]] && echo "MTP ($TF_NEMOTRON_MTP_QUANT)" || echo off)" "$PORT" "$R"
 STEPS=5
 step() { printf '%s[%s/%s]%s %s%s%s\n' "$M" "$1" "$STEPS" "$R" "$B" "$2" "$R"; }
 
@@ -115,10 +124,17 @@ sub=$(model_sub)
 if [[ ! -f "$HF_CACHE/$sub/config.json" ]]; then missing "$MODEL_ID @ ${rev:0:8} not in $HF_CACHE ($sub): $why download it"; fi
 MODEL_ARG="/root/.cache/huggingface/$sub"
 
+ENV_ARGS=(-e HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}")
+while IFS='=' read -r name _; do
+  [[ "$name" == TENSORFOLD_API_KEY ]] && continue
+  ENV_ARGS+=(-e "$name=${!name}")
+done < <(env | grep -E '^(TENSORFOLD|TF)_[A-Z0-9_]+=' || true)
+KEY_ARGS=(); [[ -z "${TENSORFOLD_API_KEY:-}" ]] || { export TENSORFOLD_API_KEY; KEY_ARGS=(-e TENSORFOLD_API_KEY); }
+
 step 2 "Checks: arguments, previous server, port, memory"
 if (( have_image )); then
   code=0
-  docker run --rm --network none --entrypoint /opt/tensorfold/native/bin/tensorfold-native "$IMAGE" \
+  docker run --rm --network none "${ENV_ARGS[@]}" --entrypoint /opt/tensorfold/native/bin/tensorfold-native "$IMAGE" \
     serve /nonexistent/argument-check --name "$SERVED_NAME" --host "$HOST" --port "$PORT" "${SERVE_ARGS[@]}" "${USER_ARGS[@]}" \
     >/dev/null 2>"$STATE_DIR/args.err" || code=$?
   if (( code == 2 )) || ! grep -q 'neither a directory' "$STATE_DIR/args.err"; then
@@ -152,13 +168,6 @@ else
   msg="only ${avail_gb} GiB memory available; a $(arg_value --context)-token window needs ~$need_gib (MemAvailable)"
   if (( DRY )) || [[ "${MEM_CHECK:-1}" == 0 ]]; then warn "$msg"; else die "$msg (MEM_CHECK=0 starts anyway)"; fi
 fi
-
-ENV_ARGS=(-e HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}")
-while IFS='=' read -r name _; do
-  [[ "$name" == TENSORFOLD_API_KEY ]] && continue
-  ENV_ARGS+=(-e "$name=${!name}")
-done < <(env | grep -E '^(TENSORFOLD|TF)_[A-Z0-9_]+=' || true)
-KEY_ARGS=(); [[ -z "${TENSORFOLD_API_KEY:-}" ]] || { export TENSORFOLD_API_KEY; KEY_ARGS=(-e TENSORFOLD_API_KEY); }
 
 step 3 "Launch: container $CONTAINER_NAME"
 log "tensorfold-native serve $MODEL_ARG --name $SERVED_NAME --host $HOST --port $PORT ${SERVE_ARGS[*]} ${USER_ARGS[*]}"
@@ -239,7 +248,8 @@ cat <<EOF
     API      http://${IP:-<spark-address>}:$PORT/v1   (model: $SERVED)
     Loaded   in ${LOADED_S}s · ${avail_gb} GiB was free
     Model    $MODEL_ID @ ${MODEL_REVISION:0:8} ($QUANT_LABEL)
-    Window   $(arg_value --context) tokens · $(arg_value --parallel) at once · $(arg_value --precision) precision · drafts $( [[ "$DRAFTS" == 1 ]] && echo MTP || echo off)
+    Profile  $PROFILE · $(arg_value --precision) precision · drafts $( [[ "$DRAFTS" == 1 ]] && echo "MTP ($TF_NEMOTRON_MTP_QUANT)" || echo off)
+    Window   $(arg_value --context) tokens · $(arg_value --parallel) at once
     Logs     docker logs -f $CONTAINER_NAME
     Restart  ./start.sh restart
     Stop     ./stop.sh

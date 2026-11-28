@@ -1,0 +1,534 @@
+diff --git a/zig/kernels/cuda/nemotron_latent.cu b/zig/kernels/cuda/nemotron_latent.cu
+index 226b6518b..fb3e19854 100644
+--- a/zig/kernels/cuda/nemotron_latent.cu
++++ b/zig/kernels/cuda/nemotron_latent.cu
+@@ -191,3 +191,146 @@ extern "C" __global__ void __launch_bounds__(256) tf_super_relu2_rows(__nv_bfloa
+     const float v = fmaxf(bf(X[i]), 0.0f);
+     X[i] = __float2bfloat16_rn(__fmul_rn(v, v));
+ }
++
++// Opt-in verify-time expert-union budgeting for latent MoE (1 block of 256 threads, 2 <= R <= 32, E <= 512, TOPK <= 32):
++// Guarantees each row's top `KEEP` experts, expands the shared union up to `BUDGET` by summed sigmoid routing mass,
++// then selects each row's top-K from the union with optional Parseval (full top-K mass) renormalization.
++// Unfilled slots route to row's top-1 expert (already in union) with weight 0.0f, keeping all expert ids in [0, S*E).
++extern "C" __global__ void __launch_bounds__(256)
++    tf_super_topk_budget(const float* __restrict__ PART, const float* __restrict__ BIAS, int* __restrict__ IDX,
++                         float* __restrict__ WT, int R, float scaling, int E, int SK, int TOPK, int S, int norm,
++                         int KEEP, int BUDGET, int PARSEVAL) {
++    constexpr int MAX_R = 32;
++    constexpr int MAX_E = 512;
++    constexpr int CANDS = 32;
++    __shared__ uint32_t in_set[MAX_E / 32];
++    __shared__ float score_acc[MAX_E];
++    __shared__ int cand_id[MAX_R][CANDS];
++    __shared__ float cand_sc[MAX_R][CANDS];
++    __shared__ float row_sum_topk[MAX_R];
++    __shared__ float red_v[8];
++    __shared__ int red_i[8];
++
++    const int t = threadIdx.x;
++    const int warp = t >> 5;
++    const int lane = t & 31;
++
++    if (t < MAX_E / 32) in_set[t] = 0u;
++    score_acc[t] = 0.0f;
++    score_acc[t + 256] = 0.0f;
++    __syncthreads();
++
++    // Phase 1: each warp ranks top-32 candidates per row (by sigmoid + bias), marks mandatory top-KEEP bits, accumulates mass.
++    for (int r = warp; r < R; r += 8) {
++        float sc[16], sel[16];
++#pragma unroll
++        for (int j = 0; j < 16; ++j) {
++            const int e = lane + j * 32;
++            sc[j] = 0.0f;
++            sel[j] = -INFINITY;
++            if (e >= E) continue;
++            float logit = 0.0f;
++            for (int s = 0; s < SK; ++s) logit = __fadd_rn(logit, PART[(s * R + r) * E + e]);
++            sc[j] = tf_sigmoid(logit);
++            const float v = __fadd_rn(sc[j], BIAS[e]);
++            sel[j] = v != v ? -INFINITY : v;
++        }
++        float sum_topk = 0.0f;
++        for (int c = 0; c < CANDS; ++c) {
++            float bv = -INFINITY;
++            int bi = 0x7fffffff;
++#pragma unroll
++            for (int j = 0; j < 16; ++j) {
++                const int e = lane + j * 32;
++                if (e < E && beats(sel[j], e, bv, bi)) bv = sel[j], bi = e;
++            }
++#pragma unroll
++            for (int off = 16; off > 0; off >>= 1) {
++                const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
++                const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
++                if (beats(ov, oi, bv, bi)) bv = ov, bi = oi;
++            }
++            float best_sc = 0.0f;
++#pragma unroll
++            for (int j = 0; j < 16; ++j) {
++                if (lane + j * 32 == bi) best_sc = sc[j], sel[j] = -INFINITY;
++            }
++            best_sc = __shfl_sync(0xffffffffu, best_sc, bi & 31);
++            if (lane == 0) {
++                const int id = (bi < E) ? bi : 0;
++                const float sv = (bi < E && bv != -INFINITY) ? best_sc : 0.0f;
++                cand_id[r][c] = id;
++                cand_sc[r][c] = sv;
++                if (c < TOPK) sum_topk = __fadd_rn(sum_topk, sv);
++                if (bi < E && bv != -INFINITY) {
++                    if (c < KEEP) atomicOr(&in_set[id >> 5], 1u << (id & 31));
++                    atomicAdd(&score_acc[id], (c < TOPK) ? sv : __fmul_rn(0.25f, sv));
++                }
++            }
++        }
++        if (lane == 0) row_sum_topk[r] = sum_topk;
++    }
++    __syncthreads();
++
++    // Phase 2: expand expert union `in_set` up to `BUDGET` by highest accumulated routing mass.
++    int cnt = 0;
++#pragma unroll
++    for (int w = 0; w < MAX_E / 32; ++w) cnt += __popc(in_set[w]);
++    const int target_b = min(E, max(cnt, BUDGET));
++    while (cnt < target_b) {
++        float bv = -1.0f;
++        int bi = 0x7fffffff;
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            const int e = t + j * 256;
++            if (e < E && ((in_set[e >> 5] >> (e & 31)) & 1u) == 0u) {
++                const float sv = score_acc[e];
++                if (sv > bv || (sv == bv && e < bi)) bv = sv, bi = e;
++            }
++        }
++#pragma unroll
++        for (int off = 16; off > 0; off >>= 1) {
++            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
++            const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
++            if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
++        }
++        if (lane == 0) red_v[warp] = bv, red_i[warp] = bi;
++        __syncthreads();
++        float best_v = red_v[0];
++        int best_i = red_i[0];
++#pragma unroll
++        for (int w = 1; w < 8; ++w) {
++            if (red_v[w] > best_v || (red_v[w] == best_v && red_i[w] < best_i)) best_v = red_v[w], best_i = red_i[w];
++        }
++        if (best_v <= 0.0f || best_i >= E) break;
++        if (t == 0) in_set[best_i >> 5] |= (1u << (best_i & 31));
++        __syncthreads();
++        cnt += 1;
++    }
++
++    // Phase 3: each row picks up to TOPK candidates from `in_set` in rank order, with Parseval renormalization.
++    const unsigned below = (1u << lane) - 1u;
++    for (int r = warp; r < R; r += 8) {
++        const int id = cand_id[r][lane];
++        const float pv = cand_sc[r][lane];
++        const bool ok = (id >= 0 && id < E) && (((in_set[id >> 5] >> (id & 31)) & 1u) != 0u);
++        const unsigned mask = __ballot_sync(0xffffffffu, ok);
++        const int rank = __popc(mask & below);
++        const int kept_n = min(TOPK, __popc(mask));
++        const bool chosen = ok && (rank < TOPK);
++        float sum_kept = chosen ? pv : 0.0f;
++#pragma unroll
++        for (int off = 16; off > 0; off >>= 1) sum_kept = __fadd_rn(sum_kept, __shfl_xor_sync(0xffffffffu, sum_kept, off));
++        const float denom = (PARSEVAL && row_sum_topk[r] > 0.0f) ? row_sum_topk[r] : sum_kept;
++        const int fallback_id = cand_id[r][0];
++        if (chosen) {
++            const float w = norm ? __fmul_rn(__fdiv_rn(pv, __fadd_rn(denom, 1e-20f)), scaling) : __fmul_rn(pv, scaling);
++            WT[r * TOPK + rank] = w;
++            for (int s = 0; s < S; ++s) IDX[(r * TOPK + rank) * S + s] = s * E + id;
++        }
++        if (lane >= kept_n && lane < TOPK) {
++            WT[r * TOPK + lane] = 0.0f;
++            for (int s = 0; s < S; ++s) IDX[(r * TOPK + lane) * S + s] = s * E + fallback_id;
++        }
++    }
++}
+diff --git a/zig/kernels/cuda/nemotron_ops.cu b/zig/kernels/cuda/nemotron_ops.cu
+index 0eb61b665..bf26ccc14 100644
+--- a/zig/kernels/cuda/nemotron_ops.cu
++++ b/zig/kernels/cuda/nemotron_ops.cu
+@@ -377,3 +377,128 @@ extern "C" __global__ void tf_nemo_scatter_rows(const unsigned* __restrict__ TOK
+     g.tok[k][g.tok_at + at] = TOK[r];
+     if (g.prob[k] != nullptr) g.prob[k][g.prob_at + at] = PROB[r];
+ }
++
++namespace {
++
++struct RelaxRule {
++    unsigned long long seed;
++    float inv_t, top_p, near, min_log;
++    unsigned top_k, pad;
++};
++
++__device__ __forceinline__ unsigned long long relax_mix(unsigned long long x) {
++    x ^= x >> 30;
++    x *= 0xBF58476D1CE4E5B9ull;
++    x ^= x >> 27;
++    x *= 0x94D049BB133111EBull;
++    return x ^ (x >> 31);
++}
++
++__device__ __forceinline__ float relax_uniform(unsigned long long seed, unsigned pos, unsigned id) {
++    unsigned long long x = relax_mix(seed + 0x9E3779B97F4A7C15ull);
++    x = relax_mix(x ^ (static_cast<unsigned long long>(pos) * 0xD1B54A32D192ED03ull));
++    x = relax_mix(x ^ static_cast<unsigned long long>(id));
++    return (static_cast<float>(static_cast<unsigned>(x >> 40)) + 0.5f) * (1.0f / 16777216.0f);
++}
++
++}  // namespace
++
++// Opt-in GPU relaxed greedy verify (1 block of 256 threads per draft row r in 0..rows-2, CUDA-graph safe):
++// Accepts draft ids[r + 1] if within top `topk` logits and within `margin` of exact argmax logit; else keeps sampled[r].
++extern "C" __global__ void __launch_bounds__(256)
++    tf_relaxed_verify_greedy(const __nv_bfloat16* __restrict__ logits, int vocab, const unsigned* __restrict__ ids,
++                             unsigned* __restrict__ sampled, int topk, float margin) {
++    __shared__ unsigned warp_cnt[8];
++    const int r = blockIdx.x;
++    const unsigned draft = ids[r + 1];
++    const unsigned exact = sampled[r];
++    if (draft == exact || draft >= static_cast<unsigned>(vocab) || exact >= static_cast<unsigned>(vocab)) return;
++    const __nv_bfloat16* row = logits + static_cast<size_t>(r) * vocab;
++    const float top_v = __bfloat162float(row[exact]);
++    const float draft_v = __bfloat162float(row[draft]);
++    if (isnan(top_v) || isnan(draft_v) || (top_v - draft_v) > margin) return;
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    unsigned better = 0u;
++    for (int i = tid; i < vocab; i += 256) {
++        const float v = __bfloat162float(row[i]);
++        if (v > draft_v || (v == draft_v && static_cast<unsigned>(i) < draft)) better += 1u;
++    }
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) better += __shfl_xor_sync(0xffffffffu, better, off);
++    if (lane == 0) warp_cnt[warp] = better;
++    __syncthreads();
++    if (tid == 0) {
++        unsigned total = 0u;
++#pragma unroll
++        for (int w = 0; w < 8; ++w) total += warp_cnt[w];
++        if (total < static_cast<unsigned>(topk)) sampled[r] = draft;
++    }
++}
++
++// Opt-in GPU relaxed sampled verify (1 block of 256 threads per draft row r in 0..rows-2, CUDA-graph safe):
++// Accepts draft ids[r + 1] when u < exp(soft) * p_target(draft) under the stream's (T, top_p, top_k, min_p) filter.
++extern "C" __global__ void __launch_bounds__(256)
++    tf_relaxed_verify_sampled(const __nv_bfloat16* __restrict__ logits, int vocab, const unsigned* __restrict__ ids,
++                              const unsigned* __restrict__ meta, const RelaxRule* __restrict__ rule_ptr,
++                              unsigned* __restrict__ sampled, float soft) {
++    __shared__ float warp_f0[8];
++    __shared__ float warp_f1[8];
++    __shared__ unsigned warp_u[8];
++    const int r = blockIdx.x;
++    const unsigned draft = ids[r + 1];
++    const unsigned exact = sampled[r];
++    if (draft == exact || draft >= static_cast<unsigned>(vocab)) return;
++    const RelaxRule rule = *rule_ptr;
++    const __nv_bfloat16* row = logits + static_cast<size_t>(r) * vocab;
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    const float inv_t = rule.inv_t;
++    float lmax = -INFINITY;
++    for (int i = tid; i < vocab; i += 256) {
++        const float v = __bfloat162float(row[i]) * inv_t;
++        if (v > lmax) lmax = v;
++    }
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, off));
++    if (lane == 0) warp_f0[warp] = lmax;
++    __syncthreads();
++    float rmax = warp_f0[0];
++#pragma unroll
++    for (int w = 1; w < 8; ++w) rmax = fmaxf(rmax, warp_f0[w]);
++    const float draft_s = __bfloat162float(row[draft]) * inv_t;
++    if (!isfinite(rmax) || !isfinite(draft_s)) return;
++    const float floor_v = (rule.min_log > -1e20f) ? (rmax + rule.min_log) : -INFINITY;
++    if (draft_s < floor_v) return;
++    float mass_total = 0.0f, mass_above = 0.0f;
++    unsigned better = 0u;
++    for (int i = tid; i < vocab; i += 256) {
++        const float v = __bfloat162float(row[i]) * inv_t;
++        if (v < floor_v) continue;
++        const float p = expf(v - rmax);
++        mass_total += p;
++        if (v > draft_s || (v == draft_s && static_cast<unsigned>(i) < draft)) {
++            mass_above += p;
++            better += 1u;
++        }
++    }
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        mass_total += __shfl_xor_sync(0xffffffffu, mass_total, off);
++        mass_above += __shfl_xor_sync(0xffffffffu, mass_above, off);
++        better += __shfl_xor_sync(0xffffffffu, better, off);
++    }
++    if (lane == 0) warp_f0[warp] = mass_total, warp_f1[warp] = mass_above, warp_u[warp] = better;
++    __syncthreads();
++    if (tid == 0) {
++        float z = 0.0f, above = 0.0f;
++        unsigned rank = 0u;
++#pragma unroll
++        for (int w = 0; w < 8; ++w) z += warp_f0[w], above += warp_f1[w], rank += warp_u[w];
++        if (z <= 0.0f) return;
++        if (rule.top_k > 0u && rank >= rule.top_k) return;
++        if (rule.top_p > 0.0f && rule.top_p < 1.0f && (above / z) >= rule.top_p) return;
++        const float p_draft = expf(draft_s - rmax) / z;
++        const unsigned pos = meta[0] + static_cast<unsigned>(r) + 1u;
++        const float u = relax_uniform(rule.seed ^ 0x517CC1B727220A95ull, pos, draft);
++        if (u < expf(soft) * p_draft) sampled[r] = draft;
++    }
++}
+diff --git a/zig/src/families/nemotron/cuda_costs.zig b/zig/src/families/nemotron/cuda_costs.zig
+index 592c59da5..0d573946d 100644
+--- a/zig/src/families/nemotron/cuda_costs.zig
++++ b/zig/src/families/nemotron/cuda_costs.zig
+@@ -33,7 +33,8 @@ fn keyParts(e: *Engine, h: *Head, v: Vocab, name: []u8, shape: []u8) ![3][]const
+     const c = e.c;
+     const gpu = e.ctx.name(name) catch "gpu";
+     const mtp_q = if (@import("cuda_modelopt.zig").mtpQuantNvfp4()) " mtp4" else "";
+-    const at = try std.fmt.bufPrint(shape, "sm{d} cuda{d} {d}/{d}/{d}/{d}/{d} draft{d} {s}{s}{s}", .{ try e.ctx.capability(), try e.ctx.d.version(), c.layers, c.hidden, c.vocab, c.experts, e.max_len, h.width(v), if (e.k.triton != null) "captured" else "own", if (c.format == .modelopt) " modelopt" else "", mtp_q });
++    const vm = @import("cuda_latent.zig").VerifyMoeBudget.resolve();
++    const at = try std.fmt.bufPrint(shape, "sm{d} cuda{d} {d}/{d}/{d}/{d}/{d} draft{d} {s}{s}{s} b{d}", .{ try e.ctx.capability(), try e.ctx.d.version(), c.layers, c.hidden, c.vocab, c.experts, e.max_len, h.width(v), if (e.k.triton != null) "captured" else "own", if (c.format == .modelopt) " modelopt" else "", mtp_q, vm.budget });
+     return .{ "nemotron-cuda", gpu, at };
+ }
+ 
+diff --git a/zig/src/families/nemotron/cuda_forward.zig b/zig/src/families/nemotron/cuda_forward.zig
+index fd9833c22..26c54fa34 100644
+--- a/zig/src/families/nemotron/cuda_forward.zig
++++ b/zig/src/families/nemotron/cuda_forward.zig
+@@ -128,13 +128,46 @@ pub const Forward = struct {
+         try f.windowSegs(&.{.{ .b = f.b, .row0 = 0, .rows = rows, .sampled = f.sampled, .slot = f.slot, .untaught = f.untaught }});
+     }
+ 
++    /// Opt-in lossy relaxed speculative verification (0 = exact).
++    const RelaxedAccept = struct {
++        topk: usize = 0,
++        margin: f32 = 0.0,
++        soft: f32 = 0.0,
++
++        fn resolve() RelaxedAccept {
++            const env = @import("sys").environment;
++            return .{
++                .topk = @min(@as(usize, 64), env.read(usize, "TF_NEMOTRON_ACCEPT_TOPK", 0) catch 0),
++                .margin = @floatCast(env.read(f64, "TF_NEMOTRON_ACCEPT_MARGIN", 0.0) catch 0.0),
++                .soft = @floatCast(env.read(f64, "TF_NEMOTRON_ACCEPT_SOFT", 0.0) catch 0.0),
++            };
++        }
++    };
++
++    fn applyRelaxed(f: *const Forward, accept: RelaxedAccept, s: Seg, logits: u64, out: u64) !void {
++        if (s.rows < 2 or s.mask.bits != 0) return;
++        if (!s.sampled) {
++            if (accept.topk > 1) try f.ops.relaxedVerifyGreedy(logits, f.c.vocab, s.b.ids, out, s.rows, accept.topk, accept.margin);
++        } else if (accept.soft > 0.0) {
++            try f.ops.relaxedVerifySampled(logits, f.c.vocab, s.b.ids, s.b.meta, s.b.rule, out, s.rows, accept.soft);
++        }
++    }
++
+     /// Every stream's rows drawn in one pass when all share a mode: the same rule, seed and position a row.
+     fn drawSegs(f: *const Forward, segs: []const Seg) !void {
+         const c = f.c;
+         const b = f.b;
+-        if (segs.len == 1) return f.sample(b.logits, segs[0].rows, segs[0].b.meta, segs[0].b.sampled, segs[0].sampled, segs[0].b.rule);
++        const accept = RelaxedAccept.resolve();
++        if (segs.len == 1) {
++            try f.sample(b.logits, segs[0].rows, segs[0].b.meta, segs[0].b.sampled, segs[0].sampled, segs[0].b.rule);
++            return f.applyRelaxed(accept, segs[0], b.logits, segs[0].b.sampled);
++        }
+         const bat = f.batch orelse {
+-            for (segs) |s| try f.sample(b.logits + s.row0 * @as(u64, c.vocab) * 2, s.rows, s.b.meta, s.b.sampled, s.sampled, s.b.rule);
++            for (segs) |s| {
++                const l = b.logits + s.row0 * @as(u64, c.vocab) * 2;
++                try f.sample(l, s.rows, s.b.meta, s.b.sampled, s.sampled, s.b.rule);
++                try f.applyRelaxed(accept, s, l, s.b.sampled);
++            }
+             return;
+         };
+         var total: usize = 0;
+@@ -148,6 +181,9 @@ pub const Forward = struct {
+         if (bat.sampled) {
+             try f.ops.drawRows(b.logits, c.vocab, bat.rules, bat.meta, bat.tokens, total, null);
+         } else try f.ops.torch().argmax(b.logits, c.vocab, c.vocab, bat.tokens, total);
++        for (segs) |s| {
++            try f.applyRelaxed(accept, s, b.logits + s.row0 * @as(u64, c.vocab) * 2, bat.tokens + s.row0 * 4);
++        }
+         var g: kern.ScatterRows = std.mem.zeroes(kern.ScatterRows);
+         var row0: usize = 0;
+         for (segs, 0..) |s, k| {
+diff --git a/zig/src/families/nemotron/cuda_kernels.zig b/zig/src/families/nemotron/cuda_kernels.zig
+index 04a5e71e4..152cae17b 100644
+--- a/zig/src/families/nemotron/cuda_kernels.zig
++++ b/zig/src/families/nemotron/cuda_kernels.zig
+@@ -78,6 +78,8 @@ pub const Kernels = struct {
+     gather_rows: cuda.Function, // a batched draft's rows from each part into the head's rows
+     gather_last: cuda.Function, // a batched draft's last rows moved down, in order
+     scatter_rows: cuda.Function, // a level's tokens and probabilities to each part's buffers
++    relaxed_greedy: cuda.Function, // opt-in GPU relaxed greedy verification
++    relaxed_sampled: cuda.Function, // opt-in GPU relaxed sampled verification
+     draws: cuda.sample.Draws, // sample.cu: the keyed draws and logprob rows
+     grammar_mask: cuda.Function, // structured output: disallowed tokens -inf before the draw
+     torch: torch_ops.Functions,
+@@ -120,6 +122,8 @@ pub const Kernels = struct {
+         k.gather_rows = try k.mods[7].function("tf_nemo_gather_rows");
+         k.gather_last = try k.mods[7].function("tf_nemo_gather_last");
+         k.scatter_rows = try k.mods[7].function("tf_nemo_scatter_rows");
++        k.relaxed_greedy = try k.mods[7].function("tf_relaxed_verify_greedy");
++        k.relaxed_sampled = try k.mods[7].function("tf_relaxed_verify_sampled");
+         k.torch = try torch_ops.Functions.resolve(k.mods[8..14]);
+         k.draws = try cuda.sample.Draws.resolve(k.mods[14]);
+         k.glue = try glue.Fns.resolve(k.mods[16..20]);
+@@ -323,6 +327,33 @@ pub const Ops = struct {
+         try o.go(o.k.scatter_rows, .{ rows, 1, 1 }, 32, 0, &a);
+     }
+ 
++    /// Opt-in GPU relaxed greedy verify over draft rows 0..rows-2 (CUDA-graph safe).
++    pub fn relaxedVerifyGreedy(o: Ops, logits: u64, vocab: usize, ids: u64, sampled: u64, rows: usize, topk: usize, margin: f32) !void {
++        if (rows < 2 or topk < 2) return;
++        var a: cuda.Args = .{};
++        a.add(logits);
++        a.add(int(vocab));
++        a.add(ids);
++        a.add(sampled);
++        a.add(int(topk));
++        a.add(margin);
++        try o.go(o.k.relaxed_greedy, .{ rows - 1, 1, 1 }, 256, 0, &a);
++    }
++
++    /// Opt-in GPU relaxed sampled verify over draft rows 0..rows-2 (CUDA-graph safe).
++    pub fn relaxedVerifySampled(o: Ops, logits: u64, vocab: usize, ids: u64, meta: u64, rule: u64, sampled: u64, rows: usize, soft: f32) !void {
++        if (rows < 2 or soft <= 0.0) return;
++        var a: cuda.Args = .{};
++        a.add(logits);
++        a.add(int(vocab));
++        a.add(ids);
++        a.add(meta);
++        a.add(rule);
++        a.add(sampled);
++        a.add(soft);
++        try o.go(o.k.relaxed_sampled, .{ rows - 1, 1, 1 }, 256, 0, &a);
++    }
++
+     /// Every projection format the kernels loaded (cuda/qlinear.zig).
+     pub fn linear(o: Ops) cuda.qlinear.Linear {
+         const m = if (o.k.modelopt) |*x| x else null;
+diff --git a/zig/src/families/nemotron/cuda_latent.zig b/zig/src/families/nemotron/cuda_latent.zig
+index e0fab9c61..a5169a650 100644
+--- a/zig/src/families/nemotron/cuda_latent.zig
++++ b/zig/src/families/nemotron/cuda_latent.zig
+@@ -38,6 +38,7 @@ pub const Fns = struct {
+     mod: cuda.Module,
+     topk: cuda.Function,
+     topk_few: cuda.Function,
++    topk_budget: cuda.Function,
+     combine: cuda.Function,
+     moe_out: cuda.Function,
+     combine_sums: cuda.Function,
+@@ -52,6 +53,7 @@ pub const Fns = struct {
+             .mod = mod,
+             .topk = try mod.function("tf_super_topk"),
+             .topk_few = try mod.function("tf_super_topk_few"),
++            .topk_budget = try mod.function("tf_super_topk_budget"),
+             .combine = try mod.function("tf_super_combine"),
+             .moe_out = try mod.function("tf_super_moe_out"),
+             .combine_sums = try mod.function("tf_super_combine_sums"),
+@@ -76,6 +78,44 @@ pub const Fns = struct {
+         if (few) return go(x.topk_few, s, .{ rows, 1, 1 }, @intCast((experts + 31) / 32 * 32), 0, &t);
+         try go(x.topk, s, .{ rows, 1, 1 }, 32, 0, &t);
+     }
++
++    /// Opt-in verify-time expert-union budgeted top-k across `rows` (2 <= rows <= 32, experts <= 512, top_k <= 32).
++    pub fn picksBudget(x: Fns, s: cuda.Stream, part: u64, bias: u64, ids: u64, wts: u64, rows: usize, scaling: f32, experts: usize, sk: usize, top_k: usize, shares: usize, norm_topk: bool, keep: usize, budget: usize, parseval: bool) !void {
++        var t: cuda.Args = .{};
++        for ([_]u64{ part, bias, ids, wts }) |p| t.add(p);
++        t.add(int(rows));
++        t.add(scaling);
++        for ([_]usize{ experts, sk, top_k, shares }) |v| t.add(int(v));
++        t.add(@as(c_int, @intFromBool(norm_topk)));
++        for ([_]usize{ keep, budget }) |v| t.add(int(v));
++        t.add(@as(c_int, @intFromBool(parseval)));
++        try go(x.topk_budget, s, .{ 1, 1, 1 }, 256, 0, &t);
++    }
++};
++
++/// Opt-in lossy verify-time MoE expert-union budgeting (0 = off / exact).
++pub const VerifyMoeBudget = struct {
++    budget: usize = 0,
++    budget_max: usize = 128,
++    keep: usize = 8,
++    parseval: bool = true,
++
++    pub fn resolve() VerifyMoeBudget {
++        const env = @import("sys").environment;
++        return .{
++            .budget = env.read(usize, "TF_NEMOTRON_VERIFY_MOE_BUDGET", 0) catch 0,
++            .budget_max = env.read(usize, "TF_NEMOTRON_VERIFY_MOE_BUDGET_MAX", 128) catch 128,
++            .keep = @max(@as(usize, 1), @min(@as(usize, 32), env.read(usize, "TF_NEMOTRON_VERIFY_MOE_KEEP", 8) catch 8)),
++            .parseval = env.read(bool, "TF_NEMOTRON_VERIFY_MOE_PARSEVAL", true) catch true,
++        };
++    }
++
++    pub fn effectiveFor(b: VerifyMoeBudget, rows: usize) usize {
++        if (b.budget == 0) return 0;
++        const cap = @max(b.budget, b.budget_max);
++        if (rows <= 8) return b.budget;
++        return @min(cap, b.budget + (rows - 8) * 4);
++    }
+ };
+ 
+ /// Picks a row the wide top-k keeps (one a lane), and experts it ranks (32 a lane); config.parse refuses past them.
+@@ -502,6 +542,12 @@ fn route(f: *const fwd.Forward, m: W.MoE, x: u64, rows: usize) !void {
+     const g = f.glue;
+     const sk = routerSlices(c.hidden);
+     try g.logits(x, m.router, b.part, rows, c.hidden, c.experts, sk);
++    const vm = VerifyMoeBudget.resolve();
++    const is_target = if (m.latent) |lt| lt.id != mtp_id else false;
++    const eff_budget = if (is_target and rows >= 2 and rows <= state.max_rows and c.experts <= 512 and c.top_k <= 32) vm.effectiveFor(rows) else 0;
++    if (eff_budget > 0) {
++        return f.ops.k.latent.?.picksBudget(g.s, b.part, m.bias, b.pick, b.wts, rows, c.routed_scaling, c.experts, sk, c.top_k, c.ownShares(), c.norm_topk, @min(vm.keep, c.top_k), eff_budget, vm.parseval);
++    }
+     try f.ops.k.latent.?.picks(g.s, rows <= state.max_rows, b.part, m.bias, b.pick, b.wts, rows, c.routed_scaling, c.experts, sk, c.top_k, c.ownShares(), c.norm_topk);
+ }
+ 
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 2e8ba994b..1f2cdef4f 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -198,6 +198,13 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_NEMOTRON_FUSED_SPLIT", .scope = .nemotron, .kind = .flag, .forms = "0 or 1 (1 fuses split-K cluster calls on wide BF16 projections; default 0)" },
+     .{ .name = "TF_NEMOTRON_MTP_QUANT", .scope = .nemotron, .kind = .word, .words = &.{ "bf16", "nvfp4" }, .forms = "bf16 or nvfp4 (nvfp4 quantizes a BF16 MTP layer and draft head to NVFP4 on GPU at load; default bf16)" },
+     .{ .name = "TF_NEMOTRON_DRAFT_IDS", .scope = .nemotron, .kind = .path, .forms = "full or a path to a whitespace-separated draft token id list (multiple of 64 ids)" },
++    .{ .name = "TF_NEMOTRON_VERIFY_MOE_BUDGET", .scope = .nemotron, .kind = .size, .forms = "opt-in verify-time routed expert union budget per layer, 0 (off) to 512 (default 0)" },
++    .{ .name = "TF_NEMOTRON_VERIFY_MOE_BUDGET_MAX", .scope = .nemotron, .kind = .size, .forms = "multi-stream verify expert union budget cap, 0 to 512 (default 128)" },
++    .{ .name = "TF_NEMOTRON_VERIFY_MOE_KEEP", .scope = .nemotron, .kind = .size, .forms = "guaranteed top experts per verify row under budgeting, 1 to 32 (default 8)" },
++    .{ .name = "TF_NEMOTRON_VERIFY_MOE_PARSEVAL", .scope = .nemotron, .kind = .flag, .forms = "0 or 1 (1 normalizes budgeted verify weights by full top-k mass; default 1)" },
++    .{ .name = "TF_NEMOTRON_ACCEPT_TOPK", .scope = .nemotron, .kind = .size, .forms = "opt-in relaxed greedy verify top-k rank limit, 0 (exact) to 64 (default 0)" },
++    .{ .name = "TF_NEMOTRON_ACCEPT_MARGIN", .scope = .nemotron, .kind = .real, .forms = "opt-in relaxed greedy verify logit margin >= 0 (default 0)" },
++    .{ .name = "TF_NEMOTRON_ACCEPT_SOFT", .scope = .nemotron, .kind = .real, .forms = "opt-in relaxed sampled verify exp(s) probability boost >= 0 (default 0)" },
+     .{ .name = "TF_GLM_HOST_CACHE", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_GLM_VISION_HOST", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_GLM_VISION_FUSED", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
+diff --git a/zig/src/platform/environment_valid_cases.zig b/zig/src/platform/environment_valid_cases.zig
+index a5df39497..0ea4048ab 100644
+--- a/zig/src/platform/environment_valid_cases.zig
++++ b/zig/src/platform/environment_valid_cases.zig
+@@ -124,6 +124,16 @@ pub const valid = [_]Case{
+     .{ .name = "TF_NEMOTRON_MTP_QUANT", .raw = "bf16", .n = 0 },
+     .{ .name = "TF_NEMOTRON_MTP_QUANT", .raw = "nvfp4", .n = 1 },
+     .{ .name = "TF_NEMOTRON_DRAFT_IDS", .raw = "full", .n = 0 },
++    .{ .name = "TF_NEMOTRON_VERIFY_MOE_BUDGET", .raw = "0", .n = 0 },
++    .{ .name = "TF_NEMOTRON_VERIFY_MOE_BUDGET", .raw = "44", .n = 44 },
++    .{ .name = "TF_NEMOTRON_VERIFY_MOE_BUDGET_MAX", .raw = "128", .n = 128 },
++    .{ .name = "TF_NEMOTRON_VERIFY_MOE_KEEP", .raw = "8", .n = 8 },
++    .{ .name = "TF_NEMOTRON_VERIFY_MOE_PARSEVAL", .raw = "0", .n = 0 },
++    .{ .name = "TF_NEMOTRON_VERIFY_MOE_PARSEVAL", .raw = "1", .n = 1 },
++    .{ .name = "TF_NEMOTRON_ACCEPT_TOPK", .raw = "0", .n = 0 },
++    .{ .name = "TF_NEMOTRON_ACCEPT_TOPK", .raw = "3", .n = 3 },
++    .{ .name = "TF_NEMOTRON_ACCEPT_MARGIN", .raw = "0", .n = 0 },
++    .{ .name = "TF_NEMOTRON_ACCEPT_SOFT", .raw = "0", .n = 0 },
+     .{ .name = "TF_ROCE_HCA", .raw = "rocep1s0f0,rocep1s0f1", .n = 2 },
+     .{ .name = "TF_ROCE_HCA", .raw = "=mlx5_0:1", .n = 1 },
+     .{ .name = "TF_DRAMA_PREFILL_ROWS", .raw = " 128 ", .n = 128 },
