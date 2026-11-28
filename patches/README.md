@@ -1,16 +1,16 @@
 # Patches
 
-Applied in order with `git apply` on TensorFold [v1.3.6](https://github.com/ashhart/TensorFold/releases/tag/v1.3.6)
-(`f56b1420`) when `scripts/prepare.sh` builds the image. Patches `0001`–`0002` make Munin 2.0 load on stock v1.3.6;
+Applied in order with `git apply` on TensorFold [v1.3.7](https://github.com/ashhart/TensorFold/releases/tag/v1.3.7)
+(`b3366549`) when `scripts/prepare.sh` builds the image. Patches `0001`–`0002` make Munin 2.0 load on stock v1.3.7;
 patches `0003`–`0004` add lossless Blackwell/Spark performance and Danish MTP optimizations (enabled by default in
 `scripts/config.sh`); patch `0005` adds an opt-in lossy `--ultrafast` verify profile (disabled by default). They leave
 Nemotron 3.5 Super VL, Lightning and Bolt checkpoints on the paths they used before.
 
 TensorFold serves the latent-MoE Nemotron-H (`nemotron_h` with `moe_latent_size`) from NVIDIA's Nemotron 3.5 Super VL
 NVFP4 export. Munin 2.0 has the same text model (88 blocks, 512 experts, 22 picked, a 1,024-wide latent, one MTP
-layer), but its ModelOpt `MIXED_PRECISION` export stores three things differently. Stock v1.3.6 refuses all three at load:
+layer), but its ModelOpt `MIXED_PRECISION` export stores three things differently. Stock v1.3.7 refuses all three at load:
 
-| Tensor | Super VL NVFP4 | Munin 2.0 NVFP4 | Stock v1.3.6 |
+| Tensor | Super VL NVFP4 | Munin 2.0 NVFP4 | Stock v1.3.7 |
 | --- | --- | --- | --- |
 | `mixer.shared_experts.{up,down}_proj` | NVFP4 | FP8 in 37 layers; FP8 up / NVFP4 down in layer 1; one bf16 half in layers 8, 41, 76 | `UnexpectedTensor` (the shared table takes NVFP4 only) |
 | `mtp.layers.1.mixer.experts.*` | NVFP4 | bf16 (the whole MTP layer is excluded from quantization) | `UnexpectedTensor` |
