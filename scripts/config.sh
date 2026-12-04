@@ -72,17 +72,17 @@ apply_profile() {
   esac
 }
 
-# The engine: TensorFold's Zig engine (tensorfold-native), built from TF_REPO at TF_REF (the v1.3.7 release) with patches/*.patch
+# The engine: TensorFold's Zig engine (tensorfold-native), built from TF_REPO at TF_REF (the v1.3.8 release) with patches/*.patch
 # applied (git apply in the checkout's root), with Zig ZIG_VERSION. Text only: no image, PDF or video libraries go into the image.
 TF_REPO="${TF_REPO:-https://github.com/ashhart/TensorFold.git}"
-TF_REF="${TF_REF:-b336654937bfbee9035af9459f77c8d6fc8aebf1}"   # v1.3.7
+TF_REF="${TF_REF:-fb00ac31e4823c7370006a51f60b2727c997a205}"   # v1.3.8
 ZIG_VERSION="${ZIG_VERSION:-0.17.0}"
 ZIG_SHA256="${ZIG_SHA256:-9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8}"
 BASE_IMAGE="${BASE_IMAGE:-nvcr.io/nvidia/pytorch:26.07-py3}"
 # libtfgrammar.so (structured output, tool_choice "required" and named functions) comes prebuilt from TensorFold's own release
 # archive, checked against its SHA-256; the archive ships it with xgrammar's Apache-2.0 notices. It matches TF_REF.
-TF_RELEASE_VERSION=1.3.7
-TF_RELEASE_AARCH64_SHA256=9487e83d63cc5c12cf86994dffa72960ecdb2b3060516ac4926603a141f39ce3
+TF_RELEASE_VERSION=1.3.8
+TF_RELEASE_AARCH64_SHA256=908d5444d2ab025c20723cade2d9efc9bdc0ce655909966a4ac2ad2be8cb0f9e
 TF_TAG="v${TF_RELEASE_VERSION}-${TF_REF:0:7}"
 IMAGE="${IMAGE:-tensorfold-munin2:${TF_TAG}}"
 image_hash() {

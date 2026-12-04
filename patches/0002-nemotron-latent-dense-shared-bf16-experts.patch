@@ -15,10 +15,10 @@ index 594ca8f..226b651 100644
 +    X[i] = __float2bfloat16_rn(__fmul_rn(v, v));
 +}
 diff --git a/zig/src/families/nemotron/cuda_engine.zig b/zig/src/families/nemotron/cuda_engine.zig
-index 01fc876..b3143b6 100644
+index b1b5a2c..63e6634 100644
 --- a/zig/src/families/nemotron/cuda_engine.zig
 +++ b/zig/src/families/nemotron/cuda_engine.zig
-@@ -175,7 +175,8 @@ pub const Engine = struct {
+@@ -177,7 +177,8 @@ pub const Engine = struct {
              if (opts.slide) return error.SlideNeedsMlx; // the learner reads MLX 4-bit projections
              try e.k.loadModelopt(ctx);
          }
@@ -29,7 +29,7 @@ index 01fc876..b3143b6 100644
          if (e.c.ck) try e.k.loadCk(ctx);
          // the ranks' lines first: a rank that never comes, refuses, fails or dies is named, not waited on
 diff --git a/zig/src/families/nemotron/cuda_latent.zig b/zig/src/families/nemotron/cuda_latent.zig
-index a98c868..8c0b195 100644
+index 1f4d0e8..0675590 100644
 --- a/zig/src/families/nemotron/cuda_latent.zig
 +++ b/zig/src/families/nemotron/cuda_latent.zig
 @@ -13,10 +13,16 @@ const state = @import("cuda_state.zig");
@@ -155,14 +155,21 @@ index a98c868..8c0b195 100644
  fn int(x: usize) c_int {
      return @intCast(x);
  }
-@@ -336,13 +407,17 @@ fn route(f: *const fwd.Forward, m: W.MoE, x: u64, rows: usize) !void {
+@@ -336,6 +407,7 @@ fn route(f: *const fwd.Forward, m: W.MoE, x: u64, rows: usize) !void {
  
- /// One share set's expert rows into `out` (fp32 a share, or four.summed's bf16 sums): routed pairs, then the shared's.
- pub fn partials(o: kern.Ops, t: Tables, s: Scratch, picks: u64, lat: u64, hidden: u64, rows: usize, own: usize, c: Config, out: u64) !void {
--    try routed(o, t, s, picks, lat, rows, own, c, out);
+ /// One share set's expert rows into `out` (fp32 a share, or summed bf16): routed pairs; the shared's beside, on `side`.
+ pub fn partials(o: kern.Ops, side: ?fwd.Side, t: Tables, s: Scratch, picks: u64, lat: u64, hidden: u64, rows: usize, own: usize, c: Config, out: u64) !void {
 +    if (t.dense != null) return error.TensorParallelNotBuilt; // denseShared refuses ranks before this is reached
+     const sh = out + @as(u64, rows * c.top_k * own) * c.latent * 4;
+     const sd = if (s.shared_plan != null) side else null; // a plan built here would share `s.plan` with the routed pairs
+     if (sd) |x| {
+@@ -344,13 +416,16 @@ pub fn partials(o: kern.Ops, side: ?fwd.Side, t: Tables, s: Scratch, picks: u64,
+         try sharedRows(.{ .k = o.k, .s = x.s }, t, s, hidden, rows, own, c, sh);
+         try x.join.record(x.s);
+     }
+-    try routed(o, t, s, picks, lat, rows, own, c, out);
 +    try routed(o, t, s, picks, lat, rows, own, c, out, four.summed(c, rows));
-     try sharedRows(o, t, s, hidden, rows, own, c, out + @as(u64, rows * c.top_k * own) * c.latent * 4);
+     if (sd) |x| try o.s.wait(x.join) else try sharedRows(o, t, s, hidden, rows, own, c, sh);
  }
  
 -/// `picks`' pairs through the routed experts into `out` (partials' first region).
@@ -177,7 +184,7 @@ index a98c868..8c0b195 100644
      const pairs = rows * c.top_k * own;
      const g = o.grouped();
      try o.plan(picks, pairs, t.routed.experts, 16, s.plan);
-@@ -374,10 +449,13 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
+@@ -382,10 +457,13 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
      const D: u64 = c.hidden;
      const Lw: u64 = c.latent;
      const sh = b.ymoe + @as(u64, pairs) * Lw * 4; // the shared expert's rows
@@ -193,7 +200,7 @@ index a98c868..8c0b195 100644
      if (side) |sd| {
          try sd.fork.record(o.s);
          try sd.s.wait(sd.fork);
-@@ -389,8 +467,8 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
+@@ -397,8 +475,8 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
      try f.mark(.route);
      try o.linear().decode(o.s, lt.into, .{ .x = b.y, .part = o.part }, b.lat, rows);
      if (f.tp != null) try worker.send(f, lt.id, rows); // the other ranks' shares start while ours run
@@ -204,7 +211,7 @@ index a98c868..8c0b195 100644
      try f.mark(.experts_down);
      // one GPU: shares interleaved by pair; ranks: each rank's rows in its own region of ymoe, in rank order
      var share_stride: u64 = Lw;
-@@ -433,7 +511,7 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
+@@ -441,7 +519,7 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
      var z: cuda.Args = .{};
      z.add(b.delta);
      z.add(sh);
@@ -213,7 +220,7 @@ index a98c868..8c0b195 100644
          z.add(int(c.hidden));
          return go(fns.moe_out_sums, o.s, .{ rows, (c.hidden + 2047) / 2048, 1 }, 256, 0, &z);
      }
-@@ -444,6 +522,19 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
+@@ -452,6 +530,19 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
      try go(fns.moe_out, o.s, .{ rows, (c.hidden + 255) / 256, 1 }, 256, 0, &z);
  }
  
@@ -233,7 +240,7 @@ index a98c868..8c0b195 100644
  /// The shared expert's pair ids for up to `rows` rows (share i % own), written once at load.
  pub fn initShareIds(fns: Fns, s: cuda.Stream, ids: u64, rows: usize, own: usize) !void {
      var a: cuda.Args = .{};
-@@ -465,3 +556,18 @@ test "router slices and a rank's expert rows" {
+@@ -473,3 +564,18 @@ test "router slices and a rank's expert rows" {
      c.world = 2;
      try std.testing.expectEqual(@as(usize, 3 * 22 * 1024 + 3 * 4096), partFloats(c, 3));
  }
@@ -278,7 +285,7 @@ index 27e37ee..02169f8 100644
      }
      try q.up(o.s, r, at.lat, rows, c.top_k * own, plan, act, items);
 diff --git a/zig/src/families/nemotron/cuda_state.zig b/zig/src/families/nemotron/cuda_state.zig
-index 2dc5bb6..5612828 100644
+index 8dd45c1..f40008f 100644
 --- a/zig/src/families/nemotron/cuda_state.zig
 +++ b/zig/src/families/nemotron/cuda_state.zig
 @@ -107,7 +107,7 @@ fn seqSizes(c: Config, max_len: usize) [seq_fields.len]usize {
